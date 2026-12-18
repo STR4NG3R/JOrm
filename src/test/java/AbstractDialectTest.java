@@ -843,13 +843,12 @@ public abstract class AbstractDialectTest {
                 .fromConfig(io.github.str4ng3r.connection.JormConfig.from(p))) {
 
             // committed transaction
-            jorm.inTransaction(db -> db.<UserDao>runner()
-                    .insert(UserDao.class, InsertTest.newUser("Pool", "pool-committed@example.com")));
+            jorm.inTransaction(tx -> tx.insert(UserDao.class, InsertTest.newUser("Pool", "pool-committed@example.com")));
 
             // rolled back transaction
             try {
-                jorm.inTransaction(db -> {
-                    db.<UserDao>runner().insert(UserDao.class, InsertTest.newUser("Pool", "pool-rolledback@example.com"));
+                jorm.inTransaction(tx -> {
+                    tx.insert(UserDao.class, InsertTest.newUser("Pool", "pool-rolledback@example.com"));
                     throw new IllegalStateException("boom");
                 });
                 fail("expected the exception to propagate");
@@ -857,15 +856,24 @@ public abstract class AbstractDialectTest {
                 assertTrue(e.getCause() instanceof IllegalStateException);
             }
 
-            assertEquals(1, jorm.<List<UserDao>>read(db -> db.<UserDao>runner()
-                    .select(SelectTest.userByEmail(dialect(), "pool-committed@example.com"), UserDao.class)).size());
-            assertEquals(0, jorm.<List<UserDao>>read(db -> db.<UserDao>runner()
-                    .select(SelectTest.userByEmail(dialect(), "pool-rolledback@example.com"), UserDao.class)).size());
+            assertEquals(1, jorm.select(SelectTest.userByEmail(dialect(), "pool-committed@example.com"), UserDao.class).size());
+            assertEquals(0, jorm.select(SelectTest.userByEmail(dialect(), "pool-rolledback@example.com"), UserDao.class).size());
+            assertEquals(1, jorm.primary().select(
+                    SelectTest.userByEmail(dialect(), "pool-committed@example.com"), UserDao.class).size());
 
             // reads are read-only, the primary is not, and a returned connection is clean
-            assertTrue(jorm.read(db -> db.connection().isReadOnly()));
-            assertFalse(jorm.write(db -> db.connection().isReadOnly()));
-            assertTrue(jorm.write(db -> db.connection().getAutoCommit()));
+            try (Connection read = jorm.readConnection()) {
+                assertTrue(read.isReadOnly());
+            }
+            try (Connection primary = jorm.connection()) {
+                assertFalse(primary.isReadOnly());
+                assertTrue(primary.getAutoCommit());
+            }
+
+            // the cursor count takes its own connection: the one of the page is already back in the pool
+            CursorPage<UserDao> page = jorm.selectCursor(2, null, usersBy("id", false), UserDao.class);
+            assertEquals(2, page.getData().size());
+            assertTrue(page.withCount().getCount() >= 2);
 
             // more threads than connections: everyone gets served, nobody sees an error
             final List<Throwable> errors = new java.util.concurrent.CopyOnWriteArrayList<>();
@@ -875,9 +883,8 @@ public abstract class AbstractDialectTest {
                 Thread thread = new Thread(() -> {
                     try {
                         for (int i = 0; i < 5; i++) {
-                            jorm.<List<UserDao>>read(db -> db.<UserDao>runner().select(
-                                    SelectTest.userByEmail(dialect(), "pool-committed@example.com"), UserDao.class));
-                            jorm.inTransaction(db -> db.connection().createStatement().execute("SELECT 1 FROM users WHERE id = 1"));
+                            jorm.select(SelectTest.userByEmail(dialect(), "pool-committed@example.com"), UserDao.class);
+                            jorm.inTransaction(tx -> tx.select(SelectTest.getUserById(dialect(), 1), UserDao.class));
                         }
                     } catch (Throwable e) {
                         errors.add(e);
@@ -892,9 +899,10 @@ public abstract class AbstractDialectTest {
             // migrations through the same pool
             assertEquals(Arrays.asList("CreateMigThings1800000000100"),
                     io.github.str4ng3r.migration.Migrations.runOnStartup(jorm));
-            assertEquals("CreateMigThings1800000000100", jorm.write(db ->
-                    new io.github.str4ng3r.migration.MigrationRunner(db.connection())
-                            .revert(io.github.str4ng3r.migration.MigrationLoader.fromPackage("testmigrations"))));
+            try (Connection c = jorm.connection()) {
+                assertEquals("CreateMigThings1800000000100", new io.github.str4ng3r.migration.MigrationRunner(c)
+                        .revert(io.github.str4ng3r.migration.MigrationLoader.fromPackage("testmigrations")));
+            }
         }
     }
 
@@ -904,9 +912,9 @@ public abstract class AbstractDialectTest {
 
     /** The same steps as the README example. Returns the average of the batch. */
     private static double processBatch(io.github.str4ng3r.connection.Jorm jorm, String batch) throws SQLException {
-        return jorm.transaction(db -> {
+        return jorm.transaction(tx -> {
             // 1. read the amounts of the batch
-            List<dao.SaleDao> sales = db.<dao.SaleDao>runner().select(
+            List<dao.SaleDao> sales = tx.select(
                     new Selector().select("sale_amounts", "amount").where("batch = :batch", p -> p.put("batch", batch)),
                     dao.SaleDao.class);
             if (sales.isEmpty()) throw new IllegalStateException("Batch " + batch + " has no sales");
@@ -917,11 +925,11 @@ public abstract class AbstractDialectTest {
             double average = sum / sales.size();
 
             // 3. save the summary
-            db.<dao.SalesSummaryDao>runner().insert(dao.SalesSummaryDao.class,
+            tx.insert(dao.SalesSummaryDao.class,
                     new dao.SalesSummaryDao(batch, average, sales.size()));
 
             // 4. take the batch out of the pool
-            int removed = db.<dao.SalesPoolDao>runner().delete(
+            int removed = tx.delete(
                     new io.github.str4ng3r.common.Delete().from("sales_pool")
                             .where("batch = :batch", p -> p.put("batch", batch)),
                     true);
@@ -932,26 +940,22 @@ public abstract class AbstractDialectTest {
     }
 
     /** The same code as the README example: one payload built from three queries. */
-    private static dao.BatchReport report(io.github.str4ng3r.connection.Jorm jorm, String batch) throws SQLException {
-        return jorm.read(db -> {
-            List<dao.SalesSummaryDao> summary = db.<dao.SalesSummaryDao>runner().select(
-                    new Selector()
-                            .select("sales_summary", "batch", "average", "salesCount")
-                            .where("batch = :batch", p -> p.put("batch", batch)),
-                    dao.SalesSummaryDao.class);
+    private static dao.BatchReport report(io.github.str4ng3r.connection.Jorm jorm, String batch) throws Exception {
+        List<dao.SalesSummaryDao> summary = jorm.select(
+                new Selector()
+                        .select("sales_summary", "batch", "average", "salesCount")
+                        .where("batch = :batch", p -> p.put("batch", batch)),
+                dao.SalesSummaryDao.class);
 
-            List<dao.SaleDao> sales = db.<dao.SaleDao>runner().select(
-                    new Selector()
-                            .select("sale_amounts", "amount")
-                            .where("batch = :batch", p -> p.put("batch", batch)),
-                    dao.SaleDao.class);
+        List<dao.SaleDao> sales = jorm.select(
+                new Selector()
+                        .select("sale_amounts", "amount")
+                        .where("batch = :batch", p -> p.put("batch", batch)),
+                dao.SaleDao.class);
 
-            int waiting = db.<dao.SalesPoolDao>runner().select(
-                    new Selector().select("sales_pool", "batch"),
-                    dao.SalesPoolDao.class).size();
+        int waiting = jorm.select(new Selector().select("sales_pool", "batch"), dao.SalesPoolDao.class).size();
 
-            return new dao.BatchReport(batch, summary.isEmpty() ? null : summary.get(0), sales, waiting);
-        });
+        return new dao.BatchReport(batch, summary.isEmpty() ? null : summary.get(0), sales, waiting);
     }
 
     @Test
@@ -971,24 +975,23 @@ public abstract class AbstractDialectTest {
         try (io.github.str4ng3r.connection.Jorm jorm = io.github.str4ng3r.connection.Jorm
                 .fromConfig(io.github.str4ng3r.connection.JormConfig.from(datasource()))) {
 
-            jorm.inTransaction(db -> {
+            jorm.inTransaction(tx -> {
                 for (double amount : new double[]{10, 20, 30})
-                    db.<dao.SaleDao>runner().insert(dao.SaleDao.class, new dao.SaleDao("OK", amount));
-                db.<dao.SaleDao>runner().insert(dao.SaleDao.class, new dao.SaleDao("BROKEN", 50.0));
-                db.<dao.SalesPoolDao>runner().insert(dao.SalesPoolDao.class, new dao.SalesPoolDao("OK"));
+                    tx.insert(dao.SaleDao.class, new dao.SaleDao("OK", amount));
+                tx.insert(dao.SaleDao.class, new dao.SaleDao("BROKEN", 50.0));
+                tx.insert(dao.SalesPoolDao.class, new dao.SalesPoolDao("OK"));
                 // "BROKEN" has sales but is not in the pool: the last step of processBatch fails
             });
 
             // success: summary saved and batch removed from the pool
             assertEquals(20.0, processBatch(jorm, "OK"), 0.0001);
-            List<dao.SalesSummaryDao> ok = jorm.read(db -> db.<dao.SalesSummaryDao>runner().select(
+            List<dao.SalesSummaryDao> ok = jorm.select(
                     new Selector().select("sales_summary", "batch", "average", "salesCount")
-                            .where("batch = :b", p -> p.put("b", "OK")), dao.SalesSummaryDao.class));
+                            .where("batch = :b", p -> p.put("b", "OK")), dao.SalesSummaryDao.class);
             assertEquals(1, ok.size());
             assertEquals(20.0, ok.get(0).getAverage(), 0.0001);
             assertEquals(Integer.valueOf(3), ok.get(0).getSalesCount());
-            assertEquals(0, jorm.read(db -> db.<dao.SalesPoolDao>runner().select(
-                    new Selector().select("sales_pool", "batch"), dao.SalesPoolDao.class)).size());
+            assertEquals(0, jorm.select(new Selector().select("sales_pool", "batch"), dao.SalesPoolDao.class).size());
 
             // failure at the last step: the summary inserted before it is rolled back too
             try {
@@ -998,9 +1001,9 @@ public abstract class AbstractDialectTest {
                 assertTrue(e.getCause() instanceof IllegalStateException);
                 assertTrue(e.getMessage().contains("was not in the pool"));
             }
-            assertEquals(0, jorm.read(db -> db.<dao.SalesSummaryDao>runner().select(
+            assertEquals(0, jorm.select(
                     new Selector().select("sales_summary", "batch", "average", "salesCount")
-                            .where("batch = :b", p -> p.put("b", "BROKEN")), dao.SalesSummaryDao.class)).size());
+                            .where("batch = :b", p -> p.put("b", "BROKEN")), dao.SalesSummaryDao.class).size());
 
             // a payload built from several queries
             dao.BatchReport done = report(jorm, "OK");
@@ -1014,10 +1017,12 @@ public abstract class AbstractDialectTest {
             assertEquals(1, failed.getSales().size());
 
             // inside a transaction the payload also sees what the same transaction just wrote
-            dao.BatchReport inside = jorm.transaction(db -> {
-                db.<dao.SalesPoolDao>runner().insert(dao.SalesPoolDao.class, new dao.SalesPoolDao("NEXT"));
-                int waiting = db.<dao.SalesPoolDao>runner().select(
-                        new Selector().select("sales_pool", "batch"), dao.SalesPoolDao.class).size();
+            // the README example uses REPEATABLE_READ, which Oracle does not offer
+            Runner.ISOLATION isolation = dialect() == Constants.SqlDialect.Oracle
+                    ? Runner.ISOLATION.SERIALIZABLE : Runner.ISOLATION.REPEATABLE_READ;
+            dao.BatchReport inside = jorm.transaction(isolation, tx -> {
+                tx.insert(dao.SalesPoolDao.class, new dao.SalesPoolDao("NEXT"));
+                int waiting = tx.select(new Selector().select("sales_pool", "batch"), dao.SalesPoolDao.class).size();
                 return new dao.BatchReport("NEXT", null, new ArrayList<dao.SaleDao>(), waiting);
             });
             assertEquals(1, inside.getBatchesWaiting());
@@ -1051,7 +1056,7 @@ public abstract class AbstractDialectTest {
         try (io.github.str4ng3r.connection.Jorm jorm = io.github.str4ng3r.connection.Jorm
                 .fromConfig(io.github.str4ng3r.connection.JormConfig.from(datasource()))) {
 
-            jorm.write(db -> db.<UserDao>runner().insert(UserDao.class, InsertTest.newUser("Original", email)));
+            jorm.insert(UserDao.class, InsertTest.newUser("Original", email));
             assertEquals("Original", cachedName(jorm, email, SelectTest.userByEmail(dialect(), email)));
 
             // changed behind JOrm's back: the cache keeps serving the old row
@@ -1059,16 +1064,16 @@ public abstract class AbstractDialectTest {
             assertEquals("Original", cachedName(jorm, email, SelectTest.userByEmail(dialect(), email)));
 
             // a write through Jorm drops the cached queries of "users"
-            jorm.write(db -> db.<UserDao>runner().update(new io.github.str4ng3r.common.Update().from("users")
+            jorm.update(new io.github.str4ng3r.common.Update().from("users")
                     .setColumnsValuesToUpdate(v -> v.put("role", "changed"))
-                    .where("email = :e", p -> p.put("e", email))));
+                    .where("email = :e", p -> p.put("e", email)));
             assertEquals("Raw", cachedName(jorm, email, SelectTest.userByEmail(dialect(), email)));
 
             // a rolled back transaction invalidates nothing
             rawUpdate("UPDATE users SET name = 'Raw2' WHERE email = '" + email + "'");
             try {
-                jorm.inTransaction(db -> {
-                    db.<UserDao>runner().update(new io.github.str4ng3r.common.Update().from("users")
+                jorm.inTransaction(tx -> {
+                    tx.update(new io.github.str4ng3r.common.Update().from("users")
                             .setColumnsValuesToUpdate(v -> v.put("role", "never"))
                             .where("email = :e", p -> p.put("e", email)));
                     throw new IllegalStateException("boom");
@@ -1079,7 +1084,7 @@ public abstract class AbstractDialectTest {
             assertEquals("Raw", cachedName(jorm, email, SelectTest.userByEmail(dialect(), email)));
 
             // a committed transaction does
-            jorm.inTransaction(db -> db.<UserDao>runner().update(new io.github.str4ng3r.common.Update().from("users")
+            jorm.inTransaction(tx -> tx.update(new io.github.str4ng3r.common.Update().from("users")
                     .setColumnsValuesToUpdate(v -> v.put("role", "committed"))
                     .where("email = :e", p -> p.put("e", email))));
             assertEquals("Raw2", cachedName(jorm, email, SelectTest.userByEmail(dialect(), email)));
@@ -1116,15 +1121,15 @@ public abstract class AbstractDialectTest {
                         store.clear();
                     }));
 
-            jorm.write(db -> db.<UserDao>runner().insert(UserDao.class, InsertTest.newUser("Custom", email)));
+            jorm.insert(UserDao.class, InsertTest.newUser("Custom", email));
             assertEquals("Custom", cachedName(jorm, email, SelectTest.userByEmail(dialect(), email)));
             assertEquals(1, store.size());
             assertEquals(Arrays.asList("users"), tables);
             invalidated.clear(); // the insert above already invalidated "users" once
 
-            jorm.write(db -> db.<UserDao>runner().update(new io.github.str4ng3r.common.Update().from("users")
+            jorm.update(new io.github.str4ng3r.common.Update().from("users")
                     .setColumnsValuesToUpdate(v -> v.put("role", "x"))
-                    .where("email = :e", p -> p.put("e", email))));
+                    .where("email = :e", p -> p.put("e", email)));
             assertEquals("the write told the provider which table changed", Arrays.asList("users"), invalidated);
             assertTrue(store.isEmpty());
         }

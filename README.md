@@ -619,10 +619,10 @@ A batch of sales is waiting in `sales_pool`. In one transaction the code reads t
 
 ```java
 public double processBatch(Jorm jorm, String batch) throws SQLException {
-    return jorm.transaction(db -> {
+    return jorm.transaction(tx -> {
 
         // 1. read the amounts of the batch
-        List<SaleDao> sales = db.<SaleDao>runner().select(
+        List<SaleDao> sales = tx.select(
                 new Selector()
                         .select("sale_amounts", "amount")
                         .where("batch = :batch", p -> p.put("batch", batch)),
@@ -636,11 +636,11 @@ public double processBatch(Jorm jorm, String batch) throws SQLException {
         double average = sum / sales.size();
 
         // 3. save the summary
-        db.<SalesSummaryDao>runner().insert(SalesSummaryDao.class,
+        tx.insert(SalesSummaryDao.class,
                 new SalesSummaryDao(batch, average, sales.size()));
 
         // 4. take the batch out of the pool
-        int removed = db.<SalesPoolDao>runner().delete(
+        int removed = tx.delete(
                 new Delete().from("sales_pool").where("batch = :batch", p -> p.put("batch", batch)),
                 true); // hard delete
         if (removed != 1)
@@ -910,81 +910,84 @@ jorm.datasource.pool.timeout-ms=30000     # wait for a free connection (default 
 jorm.datasource.driver=com.mysql.cj.jdbc.Driver   # only if your driver is not auto-registered
 ```
 
-Create one `Jorm` when the application starts, share it between threads, and close it when the application stops:
+Create one `Jorm` when the application starts, share it between threads, and close it when the application stops. It has the same methods as `Runner`: each call takes a free connection from the pool, runs the statement and gives the connection back.
 
 ```java
 Jorm jorm = Jorm.fromProperties();      // reads jorm.properties
 
-List<UserDao> users = jorm.read(db ->
-        db.<UserDao>runner().select(selector, UserDao.class));
-
-jorm.write(db ->
-        db.<UserDao>runner().insert(UserDao.class, user));
-
-jorm.inTransaction(db -> {              // commit when it returns, rollback when it throws; returns nothing
-    db.<UserDao>runner().insert(UserDao.class, user);
-    db.<OrderDao>runner().insert(OrderDao.class, order);
-});
+List<UserDao> users = jorm.select(selector, UserDao.class);
+Page<UserDao> page  = jorm.selectPaginated(1, 10, selector, UserDao.class);
+jorm.insert(UserDao.class, user);
+jorm.update(update);
+jorm.delete(delete, true);
 
 jorm.close();                           // on shutdown
 ```
 
-| Method | Node | Notes |
-|---|---|---|
-| `read(db -> ...)` | replica (round robin) | read-only connection; returns the result of the lambda |
-| `write(db -> ...)` | primary | each statement auto-commits; returns the result |
-| `transaction(db -> ...)` | primary | returns the result; also `transaction(ISOLATION.SERIALIZABLE, db -> ...)` |
-| `inTransaction(db -> ...)` | primary | same, with no result; also with an isolation level |
-| `connection()` / `readConnection()` | primary / replica | a pooled connection you close yourself, e.g. for a `MigrationRunner` |
+| Method | Node |
+|---|---|
+| `select`, `selectPaginated`, `selectCursor` | a replica (round robin), or the primary when there are none |
+| `insert`, `update`, `delete` | primary; each statement auto-commits |
+| `primary().select(...)` (and the rest) | primary, for a read that must see a write you just made |
+| `transaction(tx -> ...)` / `inTransaction(tx -> ...)` | primary, one connection for the whole lambda |
+| `connection()` / `readConnection()` | a pooled connection you close yourself, e.g. for a `MigrationRunner` |
 
-`db.runner()` gives you a `Runner` on the leased connection (one per entity type); `db.connection()` gives you the `Connection`. Do not keep either after the lambda returns: the connection goes back to the pool. If the lambda throws something that is not an `SQLException`, it is wrapped in one (as in `Runner.transaction`).
+The type goes in each call (`jorm.select(selector, UserDao.class)`), so one `Jorm` serves every entity. Manual mapping works as with `Runner`: `jorm.select(selector, UserDao.MAPPER)`.
+
+**Transactions.** Separate calls use separate connections, so they are not atomic together. Put the statements that must commit or roll back together in `transaction`. Its `tx` has the same methods, all on the connection of the transaction:
+
+```java
+jorm.inTransaction(tx -> {              // commit when it returns, rollback when it throws
+    tx.insert(UserDao.class, user);
+    tx.insert(OrderDao.class, order);
+});
+
+jorm.transaction(Runner.ISOLATION.SERIALIZABLE, tx -> { ... });   // with an isolation level
+```
+
+`transaction` returns what the lambda returns; `inTransaction` is the same for a lambda that returns nothing. Do not keep `tx` after the lambda ends. `tx.connection()` gives the raw `Connection` of the transaction for plain JDBC (do not close or commit it). If the lambda throws something that is not an `SQLException`, it is wrapped in one, as in `Runner.transaction`.
 
 ### [Returning a value: a payload built from several queries](#table-of-contents)
 
-`inTransaction` returns nothing. `read`, `write` and `transaction` return whatever the lambda returns, so one method can run several queries and hand back a single object:
+A method that needs several queries can call `jorm` several times and build the object from the results:
 
 ```java
 public class BatchReport {
     // batch, summary (may be null), sales, batchesWaiting; constructor and getters omitted
 }
 
-public BatchReport report(Jorm jorm, String batch) throws SQLException {
-    return jorm.read(db -> {
-        List<SalesSummaryDao> summary = db.<SalesSummaryDao>runner().select(
-                new Selector()
-                        .select("sales_summary", "batch", "average", "salesCount")
-                        .where("batch = :batch", p -> p.put("batch", batch)),
-                SalesSummaryDao.class);
+public BatchReport report(Jorm jorm, String batch) throws SQLException, InvalidSqlGenerationException {
+    List<SalesSummaryDao> summary = jorm.select(
+            new Selector()
+                    .select("sales_summary", "batch", "average", "salesCount")
+                    .where("batch = :batch", p -> p.put("batch", batch)),
+            SalesSummaryDao.class);
 
-        List<SaleDao> sales = db.<SaleDao>runner().select(
-                new Selector()
-                        .select("sale_amounts", "amount")
-                        .where("batch = :batch", p -> p.put("batch", batch)),
-                SaleDao.class);
+    List<SaleDao> sales = jorm.select(
+            new Selector()
+                    .select("sale_amounts", "amount")
+                    .where("batch = :batch", p -> p.put("batch", batch)),
+            SaleDao.class);
 
-        int waiting = db.<SalesPoolDao>runner().select(
-                new Selector().select("sales_pool", "batch"),
-                SalesPoolDao.class).size();
+    int waiting = jorm.select(new Selector().select("sales_pool", "batch"), SalesPoolDao.class).size();
 
-        return new BatchReport(batch, summary.isEmpty() ? null : summary.get(0), sales, waiting);
-    });
+    return new BatchReport(batch, summary.isEmpty() ? null : summary.get(0), sales, waiting);
 }
 ```
 
-All the queries of the lambda use the same pooled connection, and the connection goes back to the pool when the lambda returns. With `transaction` the payload can also include what the transaction just wrote, since it sees its own changes, and it is returned only if the transaction commits:
+Each call takes and returns its own connection and sees the data committed at the moment it runs. When the parts of the payload must agree with each other while other transactions are writing, build it inside `transaction` and return it from the lambda. It runs on one connection, sees what the same transaction just wrote, and is returned only if the transaction commits:
 
 ```java
-BatchReport report = jorm.transaction(db -> {
-    db.<SalesPoolDao>runner().insert(SalesPoolDao.class, new SalesPoolDao("NEXT"));
-    int waiting = db.<SalesPoolDao>runner().select(
-            new Selector().select("sales_pool", "batch"), SalesPoolDao.class).size();
+BatchReport report = jorm.transaction(Runner.ISOLATION.REPEATABLE_READ, tx -> {
+    tx.insert(SalesPoolDao.class, new SalesPoolDao("NEXT"));
+    int waiting = tx.select(new Selector().select("sales_pool", "batch"), SalesPoolDao.class).size();
     return new BatchReport("NEXT", null, new ArrayList<>(), waiting);
 });
 ```
 
-Each query inside `read` sees the data committed at the moment it runs. If the parts of the payload must agree with each other while other transactions are writing, run it in `transaction(ISOLATION.REPEATABLE_READ, ...)` (PostgreSQL and MySQL; Oracle offers `READ_COMMITTED` and `SERIALIZABLE`). That uses the primary node, not a replica.
+`REPEATABLE_READ` is available on PostgreSQL and MySQL; Oracle offers `READ_COMMITTED` and `SERIALIZABLE`. A transaction always uses the primary node, not a replica.
 
-**Read replicas (cluster).** Databases such as MySQL (or Aurora/RDS) have one node that accepts writes and several read-only nodes. List the read nodes and `read(...)` spreads over them; writes and transactions always go to the primary:
+**Read replicas (cluster).** Databases such as MySQL (or Aurora/RDS) have one node that accepts writes and several read-only nodes. List the read nodes and the selects spread over them; writes and transactions always go to the primary:
 
 ```properties
 jorm.datasource.url=jdbc:mysql://primary.db:3306/app
@@ -1000,12 +1003,13 @@ jorm.datasource.fallback-to-primary=true            # read from the primary when
 - Each node has its own pool of `pool.max-size` connections.
 - Replicas are used in turn. One that fails to connect is skipped for `replica-retry-ms` and then tried again. A replica that is only busy (pool full) is not marked as failed.
 - When no replica is available the read goes to the primary. With `fallback-to-primary=false` it fails instead, and the replicas are tried even inside the retry window.
-- Replicas can lag behind the primary. A read that must see a write you just made belongs in `write(...)`, not in `read(...)`.
+- Replicas can lag behind the primary. A read that must see a write you just made belongs in `jorm.primary().select(...)` or in a `transaction`.
 - Reads on a replica use `Connection.setReadOnly(true)`, so a write attempted there fails on engines that enforce it (PostgreSQL, MySQL).
-- With no `replicas` configured, `read(...)` uses the primary and the connection stays writable.
+- With no `replicas` configured, selects use the primary and the connection stays writable.
+- `selectCursor(...).withCount()` takes its own connection for the `COUNT`, since the one of the page is already back in the pool.
 - A replica list is static. Cluster endpoints that already balance by DNS (Aurora reader endpoint, RDS Proxy) can go in `jorm.datasource.replicas` as a single URL. Promoting a new primary after a failover is not handled: point `url` at an endpoint that follows the primary.
 
-**What the pool does.** A connection comes back to the pool when the lambda ends, and an unfinished transaction is rolled back and auto-commit and read-only are restored, so the next user gets a clean one. Idle connections that rested for a few seconds are validated before reuse and replaced if dead. It does not have max lifetime, connection leak detection or metrics: for that, keep using HikariCP and pass its connections to `Runner`, as below.
+**What the pool does.** A connection comes back to the pool when the call or the transaction ends, and an unfinished transaction is rolled back and auto-commit and read-only are restored, so the next user gets a clean one. Idle connections that rested for a few seconds are validated before reuse and replaced if dead. It does not have max lifetime, connection leak detection or metrics: for that, keep using HikariCP and pass its connections to `Runner`, as below.
 
 **Migrations.** `Migrations.runOnStartup(jorm)` takes a connection from the primary and applies the pending migrations if `jorm.migrations.run-on-startup=true`.
 
@@ -1415,17 +1419,17 @@ users|app.UserDao|SELECT id, name, email FROM users WHERE role = ?|[admin]
 Writes made through `Jorm` drop the cached queries of the tables they touched, right after they commit:
 
 ```java
-jorm.write(db -> db.<UserDao>runner().update(update));   // drops every cached query that read "users"
+jorm.update(update);                       // drops every cached query that read "users"
 
-jorm.inTransaction(db -> {
-    db.<UserDao>runner().insert(UserDao.class, user);
-    db.<OrderDao>runner().insert(OrderDao.class, order);
-});                                                       // after the commit: drops "users" and "orders"
+jorm.inTransaction(tx -> {
+    tx.insert(UserDao.class, user);
+    tx.insert(OrderDao.class, order);
+});                                         // after the commit: drops "users" and "orders"
 ```
 
 - A transaction that rolls back invalidates nothing. A query with a join is dropped when any of its tables is written.
-- Insert, update, delete and batch insert made with `db.runner()` are tracked. Raw SQL on `db.connection()`, another application or a migration are not: call `jorm.invalidateCache("users")` for those (or `jorm.clearCache()`).
-- With read replicas, a replica that lags can put an old row back in the cache just after an invalidation. Use a short TTL for those queries, or read them with `write(...)`.
+- Insert, update, delete and batch insert made with `jorm` or `tx` are tracked. Raw SQL on `tx.connection()` or `jorm.connection()`, another application or a migration are not: call `jorm.invalidateCache("users")` for those (or `jorm.clearCache()`).
+- With read replicas, a replica that lags can put an old row back in the cache just after an invalidation. Use a short TTL for those queries, or read them with `jorm.primary().select(...)`.
 
 ### [Choosing where it lives: `setCache`](#table-of-contents)
 

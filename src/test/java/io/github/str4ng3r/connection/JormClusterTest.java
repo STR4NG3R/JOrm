@@ -23,7 +23,15 @@ public class JormClusterTest {
     }
 
     private static String nodeOf(Jorm jorm, boolean read) throws SQLException {
-        return read ? jorm.read(db -> db.connection().toString()) : jorm.write(db -> db.connection().toString());
+        try (Connection c = read ? jorm.readConnection() : jorm.connection()) {
+            return c.toString();
+        }
+    }
+
+    private static boolean readOnly(Jorm jorm, boolean read) throws SQLException {
+        try (Connection c = read ? jorm.readConnection() : jorm.connection()) {
+            return c.isReadOnly();
+        }
     }
 
     @Test
@@ -35,21 +43,21 @@ public class JormClusterTest {
                 "PooledConnection[replica 1]", "PooledConnection[replica 2]",
                 "PooledConnection[replica 1]", "PooledConnection[replica 2]"), reads);
         assertEquals("PooledConnection[primary]", nodeOf(jorm, false));
-        assertEquals("PooledConnection[primary]", jorm.transaction(db -> db.connection().toString()));
+        assertEquals("PooledConnection[primary]", jorm.transaction(tx -> tx.connection().toString()));
     }
 
     @Test
     public void replicaConnectionsAreReadOnlyAndThePrimaryIsNot() throws Exception {
         Jorm jorm = cluster(new FakeNode(), true, 1000, new FakeNode());
-        assertTrue(jorm.read(db -> db.connection().isReadOnly()));
-        assertFalse(jorm.write(db -> db.connection().isReadOnly()));
+        assertTrue(readOnly(jorm, true));
+        assertFalse(readOnly(jorm, false));
     }
 
     @Test
     public void withoutReplicasReadsUseThePrimary() throws Exception {
         Jorm jorm = cluster(new FakeNode(), true, 1000);
         assertEquals("PooledConnection[primary]", nodeOf(jorm, true));
-        assertFalse("the primary must stay writable", jorm.read(db -> db.connection().isReadOnly()));
+        assertFalse("the primary must stay writable", readOnly(jorm, true));
     }
 
     @Test
@@ -77,7 +85,7 @@ public class JormClusterTest {
         b.down = true;
         Jorm jorm = cluster(new FakeNode(), true, 1000, a, b);
         assertEquals("PooledConnection[primary]", nodeOf(jorm, true));
-        assertFalse(jorm.read(db -> db.connection().isReadOnly()));
+        assertFalse(readOnly(jorm, true));
     }
 
     @Test
@@ -86,7 +94,7 @@ public class JormClusterTest {
         a.down = true;
         Jorm jorm = cluster(new FakeNode(), false, 1000, a);
         try {
-            jorm.read(db -> "never");
+            jorm.readConnection();
             fail();
         } catch (SQLException e) {
             assertEquals("node is down", e.getMessage());
@@ -106,11 +114,53 @@ public class JormClusterTest {
     }
 
     @Test
+    public void selectsGoToAReplicaAndWritesAndPrimaryGoToThePrimary() throws Exception {
+        FakeNode primary = new FakeNode();
+        FakeNode replica = new FakeNode();
+        Jorm jorm = cluster(primary, true, 1000, replica);
+        io.github.str4ng3r.common.Selector selector = new io.github.str4ng3r.common.Selector().select("users", "id");
+
+        expectFake(() -> jorm.select(selector, rs -> "row"));
+        assertEquals(1, replica.statements.get());
+        assertEquals(0, primary.statements.get());
+
+        expectFake(() -> jorm.update(new io.github.str4ng3r.common.Update().from("users")
+                .setColumnsValuesToUpdate(v -> v.put("name", "x"))
+                .where("id = :id", p -> p.put("id", 1))));
+        expectFake(() -> jorm.delete(new io.github.str4ng3r.common.Delete().from("users")
+                .where("id = :id", p -> p.put("id", 1)), true));
+        assertEquals(2, primary.statements.get());
+
+        expectFake(() -> jorm.primary().select(selector, rs -> "row"));
+        assertEquals("primary() reads from the primary", 3, primary.statements.get());
+        assertEquals(1, replica.statements.get());
+
+        expectFake(() -> jorm.transaction(tx -> tx.select(selector, rs -> "row")));
+        assertEquals("transactions use the primary", 4, primary.statements.get());
+
+        assertEquals("connections go back even when the query fails", 0, jorm.primaryInUse());
+        assertEquals(0, jorm.replicaInUse(0));
+    }
+
+    private interface Call {
+        void run() throws Exception;
+    }
+
+    private static void expectFake(Call call) throws Exception {
+        try {
+            call.run();
+            fail("the fake node should have refused the statement");
+        } catch (SQLException e) {
+            assertTrue(e.getMessage(), e.getMessage().contains("fake node"));
+        }
+    }
+
+    @Test
     public void transactionCommitsAndGivesTheConnectionBack() throws Exception {
         FakeNode primary = new FakeNode();
         Jorm jorm = cluster(primary, true, 1000);
-        String result = jorm.transaction(db -> {
-            assertFalse(db.connection().getAutoCommit());
+        String result = jorm.transaction(tx -> {
+            assertFalse(tx.connection().getAutoCommit());
             return "done";
         });
         assertEquals("done", result);
@@ -125,7 +175,7 @@ public class JormClusterTest {
         FakeNode primary = new FakeNode();
         Jorm jorm = cluster(primary, true, 1000);
         try {
-            jorm.inTransaction(db -> {
+            jorm.inTransaction(tx -> {
                 throw new IllegalStateException("boom");
             });
             fail();
@@ -143,7 +193,7 @@ public class JormClusterTest {
         Jorm jorm = cluster(new FakeNode(), true, 1000);
         final SQLException original = new SQLException("constraint");
         try {
-            jorm.write(db -> {
+            jorm.transaction(tx -> {
                 throw original;
             });
             fail();
@@ -158,7 +208,7 @@ public class JormClusterTest {
         FakeNode primary = new FakeNode();
         Jorm jorm = cluster(primary, true, 1000);
         Integer inside = jorm.transaction(Runner.ISOLATION.SERIALIZABLE,
-                db -> db.connection().getTransactionIsolation());
+                tx -> tx.connection().getTransactionIsolation());
         assertEquals(Integer.valueOf(Connection.TRANSACTION_SERIALIZABLE), inside);
         assertEquals(Connection.TRANSACTION_READ_COMMITTED, primary.only().isolation);
     }
@@ -174,7 +224,7 @@ public class JormClusterTest {
         assertTrue(primary.only().closed);
         assertTrue(replica.only().closed);
         try {
-            jorm.write(db -> null);
+            jorm.connection();
             fail();
         } catch (SQLException e) {
             assertTrue(e.getMessage().contains("closed"));

@@ -2,12 +2,19 @@ package io.github.str4ng3r.connection;
 
 import io.github.str4ng3r.cache.CacheSettings;
 import io.github.str4ng3r.cache.QueryCache;
+import io.github.str4ng3r.common.Delete;
 import io.github.str4ng3r.common.Selector;
+import io.github.str4ng3r.common.Update;
+import io.github.str4ng3r.exceptions.InvalidCurrentPageException;
+import io.github.str4ng3r.exceptions.InvalidSqlGenerationException;
+import io.github.str4ng3r.sql.CursorPage;
+import io.github.str4ng3r.sql.OffsetPage;
 import io.github.str4ng3r.sql.Runner;
 
 import java.io.IOException;
 import java.sql.Connection;
 import java.sql.DriverManager;
+import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.util.ArrayList;
 import java.util.Collections;
@@ -15,9 +22,11 @@ import java.util.List;
 import java.time.Duration;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Consumer;
+import java.util.function.Function;
 
 /**
- * Opens, pools and closes the connections for you, from {@code jorm.properties}.
+ * Opens, pools and closes the connections for you, from {@code jorm.properties}, and offers the
+ * methods of {@code Runner}. Each call takes a free connection from the pool and gives it back.
  *
  * <pre>
  * jorm.datasource.url=jdbc:mysql://primary:3306/app
@@ -32,21 +41,28 @@ import java.util.function.Consumer;
  *
  * <pre>
  * Jorm jorm = Jorm.fromProperties();
- * List&lt;UserDao&gt; users = jorm.read(db -&gt; db.&lt;UserDao&gt;runner().select(selector, UserDao.class));
- * jorm.inTransaction(db -&gt; db.&lt;UserDao&gt;runner().insert(UserDao.class, user));
+ * List&lt;UserDao&gt; users = jorm.select(selector, UserDao.class);
+ * jorm.insert(UserDao.class, user);
+ * jorm.inTransaction(tx -&gt; {
+ *     tx.insert(UserDao.class, user);
+ *     tx.insert(OrderDao.class, order);
+ * });
  * </pre>
  *
- * <p>{@code write} and {@code transaction} use the primary node. {@code read} uses the replicas in
- * turn (read-only connections); with no replicas configured it uses the primary. Replicas can lag
- * behind the primary, so a read that must see a write you just made belongs in {@code write}.
+ * <p>Selects go to the replicas in turn (read-only connections); with no replicas configured they
+ * use the primary. Inserts, updates, deletes and transactions use the primary. Replicas can lag
+ * behind the primary, so a read that must see a write you just made belongs in {@link #primary()}.
  * A replica that fails to connect is skipped for {@code replica-retry-ms}; when none is available
  * the read goes to the primary unless {@code fallback-to-primary=false}.
  *
+ * <p>Separate calls use separate connections and are not atomic together: use
+ * {@link #transaction} for that.
+ *
  * <p>{@link #cachedSelect} keeps the result of a query in a cache (internal, Caffeine, Redis...,
- * see {@link #setCache}). The writes made through this class drop the cached queries of the tables
+ * see {@link #setCache}). Writes made through this class drop the cached queries of the tables
  * they touched, right after they commit.
  */
-public final class Jorm implements AutoCloseable {
+public final class Jorm implements Queries, AutoCloseable {
 
     private static final class Node {
         final String name;
@@ -142,32 +158,204 @@ public final class Jorm implements AutoCloseable {
     }
 
     // -------------------------------------------------------------------------
-    // Work
+    // Queries: each call takes a connection from the pool and gives it back
     // -------------------------------------------------------------------------
 
-    /** Runs {@code work} on a replica (or the primary when there are none) and returns its result. */
-    public <R> R read(Work<R> work) throws SQLException {
-        try (Connection c = readConnection()) {
-            return call(work, new Session(c));
-        }
+    /** Selects go to a replica (the primary when there are none); writes go to the primary. */
+    private final Pooled replicaReads = new Pooled(true);
+    /** Everything goes to the primary. */
+    private final Pooled primaryReads = new Pooled(false);
+
+    /**
+     * The same methods, with the selects on the primary. Use it for a read that must see a write
+     * you just made, since replicas can lag behind.
+     */
+    public Queries primary() {
+        return primaryReads;
     }
 
-    /** Runs {@code work} on the primary and returns its result. Each statement auto-commits. */
-    public <R> R write(Work<R> work) throws SQLException {
-        try (Connection c = connection()) {
-            Session session = new Session(c);
-            try {
-                return call(work, session);
-            } finally {
-                invalidate(session); // each statement auto-committed, even if a later one failed
+    @Override
+    public <T> List<T> select(Selector selector, Class<T> type) throws SQLException, InvalidSqlGenerationException {
+        return replicaReads.select(selector, type);
+    }
+
+    @Override
+    public <T> List<T> select(Selector selector, Function<ResultSet, T> mapper)
+            throws SQLException, InvalidSqlGenerationException {
+        return replicaReads.select(selector, mapper);
+    }
+
+    @Override
+    public <T> OffsetPage<T> selectPaginated(int currentPage, int pageSize, Selector selector, Class<T> type)
+            throws SQLException, InvalidSqlGenerationException, InvalidCurrentPageException {
+        return replicaReads.selectPaginated(currentPage, pageSize, selector, type);
+    }
+
+    @Override
+    public <T> OffsetPage<T> selectPaginated(int currentPage, int pageSize, Selector selector,
+                                             Function<ResultSet, T> mapper)
+            throws SQLException, InvalidSqlGenerationException, InvalidCurrentPageException {
+        return replicaReads.selectPaginated(currentPage, pageSize, selector, mapper);
+    }
+
+    @Override
+    public <T> CursorPage<T> selectCursor(int pageSize, String cursor, Selector selector, Class<T> type)
+            throws SQLException, InvalidSqlGenerationException {
+        return replicaReads.selectCursor(pageSize, cursor, selector, type);
+    }
+
+    @Override
+    public <T> CursorPage<T> selectCursor(int pageSize, String cursor, Selector selector,
+                                          Function<ResultSet, T> mapper)
+            throws SQLException, InvalidSqlGenerationException {
+        return replicaReads.selectCursor(pageSize, cursor, selector, mapper);
+    }
+
+    @Override
+    public <T> int insert(Class<T> type, T entity)
+            throws SQLException, InvalidSqlGenerationException, IllegalAccessException {
+        return replicaReads.insert(type, entity);
+    }
+
+    @Override
+    public <T> void insert(Class<T> type, List<T> entities, int batchSize)
+            throws SQLException, InvalidSqlGenerationException, IllegalAccessException {
+        replicaReads.insert(type, entities, batchSize);
+    }
+
+    @Override
+    public int update(Update update) throws SQLException, InvalidSqlGenerationException {
+        return replicaReads.update(update);
+    }
+
+    @Override
+    public int delete(Delete delete, boolean hardDelete) throws SQLException, InvalidSqlGenerationException {
+        return replicaReads.delete(delete, hardDelete);
+    }
+
+    @Override
+    public <T> int delete(T entity, boolean hardDelete) throws SQLException, InvalidSqlGenerationException {
+        return replicaReads.delete(entity, hardDelete);
+    }
+
+    /** One call = one leased connection, returned to the pool before the method returns. */
+    private final class Pooled implements Queries {
+        private final boolean readsOnReplica;
+
+        Pooled(boolean readsOnReplica) {
+            this.readsOnReplica = readsOnReplica;
+        }
+
+        private Connection forRead() throws SQLException {
+            return readsOnReplica ? readConnection() : connection();
+        }
+
+        /** A runner for a select; {@code withCount()} on a cursor page takes its own connection. */
+        private <T> Runner<T> reader(Connection c) {
+            return new Runner<T>(c).countWith(this::forRead);
+        }
+
+        /** A runner for a write: each statement auto-commits, so the cache is invalidated right away. */
+        private <T> Runner<T> writer(Connection c) {
+            return new Runner<T>(c).onWrite(Jorm.this::invalidateTable);
+        }
+
+        @Override
+        public <T> List<T> select(Selector selector, Class<T> type) throws SQLException, InvalidSqlGenerationException {
+            try (Connection c = forRead()) {
+                return this.<T>reader(c).select(selector, type);
+            }
+        }
+
+        @Override
+        public <T> List<T> select(Selector selector, Function<ResultSet, T> mapper)
+                throws SQLException, InvalidSqlGenerationException {
+            try (Connection c = forRead()) {
+                return this.<T>reader(c).select(selector, mapper);
+            }
+        }
+
+        @Override
+        public <T> OffsetPage<T> selectPaginated(int currentPage, int pageSize, Selector selector, Class<T> type)
+                throws SQLException, InvalidSqlGenerationException, InvalidCurrentPageException {
+            try (Connection c = forRead()) {
+                return this.<T>reader(c).selectPaginated(currentPage, pageSize, selector, type);
+            }
+        }
+
+        @Override
+        public <T> OffsetPage<T> selectPaginated(int currentPage, int pageSize, Selector selector,
+                                                 Function<ResultSet, T> mapper)
+                throws SQLException, InvalidSqlGenerationException, InvalidCurrentPageException {
+            try (Connection c = forRead()) {
+                return this.<T>reader(c).selectPaginated(currentPage, pageSize, selector, mapper);
+            }
+        }
+
+        @Override
+        public <T> CursorPage<T> selectCursor(int pageSize, String cursor, Selector selector, Class<T> type)
+                throws SQLException, InvalidSqlGenerationException {
+            try (Connection c = forRead()) {
+                return this.<T>reader(c).selectCursor(pageSize, cursor, selector, type);
+            }
+        }
+
+        @Override
+        public <T> CursorPage<T> selectCursor(int pageSize, String cursor, Selector selector,
+                                              Function<ResultSet, T> mapper)
+                throws SQLException, InvalidSqlGenerationException {
+            try (Connection c = forRead()) {
+                return this.<T>reader(c).selectCursor(pageSize, cursor, selector, mapper);
+            }
+        }
+
+        @Override
+        public <T> int insert(Class<T> type, T entity)
+                throws SQLException, InvalidSqlGenerationException, IllegalAccessException {
+            try (Connection c = connection()) {
+                return this.<T>writer(c).insert(type, entity);
+            }
+        }
+
+        @Override
+        public <T> void insert(Class<T> type, List<T> entities, int batchSize)
+                throws SQLException, InvalidSqlGenerationException, IllegalAccessException {
+            try (Connection c = connection()) {
+                this.<T>writer(c).insert(type, entities, batchSize);
+            }
+        }
+
+        @Override
+        public int update(Update update) throws SQLException, InvalidSqlGenerationException {
+            try (Connection c = connection()) {
+                return writer(c).update(update);
+            }
+        }
+
+        @Override
+        public int delete(Delete delete, boolean hardDelete) throws SQLException, InvalidSqlGenerationException {
+            try (Connection c = connection()) {
+                return writer(c).delete(delete, hardDelete);
+            }
+        }
+
+        @Override
+        public <T> int delete(T entity, boolean hardDelete) throws SQLException, InvalidSqlGenerationException {
+            try (Connection c = connection()) {
+                return this.<T>writer(c).delete(entity, hardDelete);
             }
         }
     }
 
+    // -------------------------------------------------------------------------
+    // Transactions: several calls on one connection
+    // -------------------------------------------------------------------------
+
     /**
      * Runs {@code work} on the primary in one transaction: commit when it returns, rollback when it
-     * throws. Anything thrown that is not an {@link SQLException} is wrapped in one, as in
-     * {@code Runner.transaction}.
+     * throws. {@code tx} has the same methods as this class. Returns what the lambda returns, only
+     * if the transaction commits. Anything thrown that is not an {@link SQLException} is wrapped in
+     * one, as in {@code Runner.transaction}.
      */
     public <R> R transaction(Work<R> work) throws SQLException {
         return transaction(null, work);
@@ -183,10 +371,10 @@ public final class Jorm implements AutoCloseable {
             }
             c.setAutoCommit(false);
             try {
-                Session session = new Session(c);
-                R result = call(work, session);
+                Transaction tx = new Transaction(c);
+                R result = call(work, tx);
                 c.commit();
-                invalidate(session); // only after the commit, and never when it was rolled back
+                invalidate(tx.writtenTables()); // only after the commit, and never when it was rolled back
                 return result;
             } catch (SQLException e) {
                 rollbackQuietly(c, e);
@@ -203,13 +391,14 @@ public final class Jorm implements AutoCloseable {
         }
     }
 
+    /** Same as {@link #transaction(Work)}, for work that returns nothing. */
     public void inTransaction(Task task) throws SQLException {
         inTransaction(null, task);
     }
 
     public void inTransaction(Runner.ISOLATION isolation, Task task) throws SQLException {
-        transaction(isolation, session -> {
-            task.run(session);
+        transaction(isolation, tx -> {
+            task.run(tx);
             return null;
         });
     }
@@ -291,14 +480,18 @@ public final class Jorm implements AutoCloseable {
 
     /** Same, with a TTL for this query instead of the default one. */
     public <T> List<T> cachedSelect(Selector selector, Class<T> type, Duration ttl) throws SQLException {
-        return cache().select(selector, type, ttl == null ? 0 : ttl.toMillis(),
-                () -> read(db -> db.<T>runner().select(selector, type)));
+        return cache().select(selector, type, ttl == null ? 0 : ttl.toMillis(), () -> {
+            try {
+                return select(selector, type);
+            } catch (InvalidSqlGenerationException e) {
+                throw new SQLException(e.getMessage(), e);
+            }
+        });
     }
 
     /**
-     * Drops the cached queries that read these tables. {@code write} and {@code transaction} already
-     * do it for what they write through {@code db.runner()}; use this for changes made another way
-     * (raw SQL, another application, a migration).
+     * Drops the cached queries that read these tables. Writes made through this class already do
+     * it; use this for changes made another way (raw SQL, another application, a migration).
      */
     public void invalidateCache(String... tables) {
         cache().invalidate(java.util.Arrays.asList(tables));
@@ -318,11 +511,14 @@ public final class Jorm implements AutoCloseable {
         }
     }
 
-    private void invalidate(Session session) {
+    private void invalidate(java.util.Set<String> tables) {
         QueryCache current = cache; // nothing to do if no query was ever cached
-        if (current == null) return;
-        java.util.Set<String> tables = session.writtenTables();
-        if (!tables.isEmpty()) current.invalidate(tables);
+        if (current != null && !tables.isEmpty()) current.invalidate(tables);
+    }
+
+    private void invalidateTable(String table) {
+        QueryCache current = cache;
+        if (current != null) current.invalidate(Collections.singletonList(table));
     }
 
     @Override
@@ -333,9 +529,9 @@ public final class Jorm implements AutoCloseable {
 
     // -------------------------------------------------------------------------
 
-    private static <R> R call(Work<R> work, Session session) throws SQLException {
+    private static <R> R call(Work<R> work, Transaction tx) throws SQLException {
         try {
-            return work.apply(session);
+            return work.apply(tx);
         } catch (SQLException e) {
             throw e;
         } catch (Exception e) {

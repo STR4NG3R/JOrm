@@ -328,7 +328,31 @@ public class Runner<T> extends CommonRunner {
     private CursorPage.Counter cursorCounter(Selector selector) throws InvalidSqlGenerationException {
         // A reused selector may still carry the previous page's cursor; count the whole set.
         SqlParameter base = selector.clearKeyset().getSqlAndParameters();
-        return () -> jdbcUtils.getCount(getConnection(), selector, base, alias);
+        final ConnectionSource source = countSource;
+        if (source == null) return () -> jdbcUtils.getCount(getConnection(), selector, base, alias);
+        return () -> {
+            try (Connection c = source.get()) {
+                return jdbcUtils.getCount(c, selector, base, alias);
+            }
+        };
+    }
+
+    /** Supplies a connection that the caller closes. */
+    @FunctionalInterface
+    public interface ConnectionSource {
+        Connection get() throws SQLException;
+    }
+
+    private ConnectionSource countSource;
+
+    /**
+     * Makes {@link CursorPage#withCount()} take its own connection from {@code source} (and close
+     * it) instead of using this runner's one. {@code Jorm} uses it because the connection of the
+     * runner is back in the pool by the time {@code withCount()} is called.
+     */
+    public Runner<T> countWith(ConnectionSource source) {
+        this.countSource = source;
+        return this;
     }
 
     /**
