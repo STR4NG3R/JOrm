@@ -985,4 +985,105 @@ public abstract class AbstractDialectTest {
                 }
         }
     }
+
+    // -------------------------------------------------------------------------
+    // Query cache through Jorm
+    // -------------------------------------------------------------------------
+
+    private static String cachedName(io.github.str4ng3r.connection.Jorm jorm, String email, Selector selector)
+            throws SQLException {
+        List<UserDao> rows = jorm.cachedSelect(selector, UserDao.class);
+        return rows.isEmpty() ? null : rows.get(0).getName();
+    }
+
+    private void rawUpdate(String sql) throws SQLException {
+        try (java.sql.Statement st = getConnection().createStatement()) {
+            st.executeUpdate(sql);
+        }
+    }
+
+    @Test
+    public void w8_cachedSelectIsInvalidatedByCommittedWritesOnly() throws Exception {
+        final String email = "cache-test@example.com";
+        try (io.github.str4ng3r.connection.Jorm jorm = io.github.str4ng3r.connection.Jorm
+                .fromConfig(io.github.str4ng3r.connection.JormConfig.from(datasource()))) {
+
+            jorm.write(db -> db.<UserDao>runner().insert(UserDao.class, InsertTest.newUser("Original", email)));
+            assertEquals("Original", cachedName(jorm, email, SelectTest.userByEmail(dialect(), email)));
+
+            // changed behind JOrm's back: the cache keeps serving the old row
+            rawUpdate("UPDATE users SET name = 'Raw' WHERE email = '" + email + "'");
+            assertEquals("Original", cachedName(jorm, email, SelectTest.userByEmail(dialect(), email)));
+
+            // a write through Jorm drops the cached queries of "users"
+            jorm.write(db -> db.<UserDao>runner().update(new io.github.str4ng3r.common.Update().from("users")
+                    .setColumnsValuesToUpdate(v -> v.put("role", "changed"))
+                    .where("email = :e", p -> p.put("e", email))));
+            assertEquals("Raw", cachedName(jorm, email, SelectTest.userByEmail(dialect(), email)));
+
+            // a rolled back transaction invalidates nothing
+            rawUpdate("UPDATE users SET name = 'Raw2' WHERE email = '" + email + "'");
+            try {
+                jorm.inTransaction(db -> {
+                    db.<UserDao>runner().update(new io.github.str4ng3r.common.Update().from("users")
+                            .setColumnsValuesToUpdate(v -> v.put("role", "never"))
+                            .where("email = :e", p -> p.put("e", email)));
+                    throw new IllegalStateException("boom");
+                });
+                fail();
+            } catch (SQLException expected) {
+            }
+            assertEquals("Raw", cachedName(jorm, email, SelectTest.userByEmail(dialect(), email)));
+
+            // a committed transaction does
+            jorm.inTransaction(db -> db.<UserDao>runner().update(new io.github.str4ng3r.common.Update().from("users")
+                    .setColumnsValuesToUpdate(v -> v.put("role", "committed"))
+                    .where("email = :e", p -> p.put("e", email))));
+            assertEquals("Raw2", cachedName(jorm, email, SelectTest.userByEmail(dialect(), email)));
+
+            // changes made another way are invalidated by hand
+            rawUpdate("UPDATE users SET name = 'Raw3' WHERE email = '" + email + "'");
+            assertEquals("Raw2", cachedName(jorm, email, SelectTest.userByEmail(dialect(), email)));
+            jorm.invalidateCache("users");
+            assertEquals("Raw3", cachedName(jorm, email, SelectTest.userByEmail(dialect(), email)));
+
+            // other parameters are other entries
+            assertNull(cachedName(jorm, "nobody@example.com", SelectTest.userByEmail(dialect(), "nobody@example.com")));
+            assertEquals("Raw3", cachedName(jorm, email, SelectTest.userByEmail(dialect(), email)));
+        }
+    }
+
+    @Test
+    public void w9_aCustomProviderRegisteredInTheCallbackIsUsed() throws Exception {
+        final String email = "cache-custom@example.com";
+        final java.util.Map<String, Object> store = new java.util.concurrent.ConcurrentHashMap<>();
+        final List<String> invalidated = new java.util.concurrent.CopyOnWriteArrayList<>();
+        final List<Object> tables = new java.util.concurrent.CopyOnWriteArrayList<>();
+
+        try (io.github.str4ng3r.connection.Jorm jorm = io.github.str4ng3r.connection.Jorm
+                .fromConfig(io.github.str4ng3r.connection.JormConfig.from(datasource()))) {
+            jorm.setCache(cache -> cache
+                    .get(store::get)
+                    .put((key, value, ttlMs, readTables) -> {
+                        store.put(key, value);
+                        tables.addAll(readTables);
+                    })
+                    .invalidate(table -> {
+                        invalidated.add(table);
+                        store.clear();
+                    }));
+
+            jorm.write(db -> db.<UserDao>runner().insert(UserDao.class, InsertTest.newUser("Custom", email)));
+            assertEquals("Custom", cachedName(jorm, email, SelectTest.userByEmail(dialect(), email)));
+            assertEquals(1, store.size());
+            assertEquals(Arrays.asList("users"), tables);
+            invalidated.clear(); // the insert above already invalidated "users" once
+
+            jorm.write(db -> db.<UserDao>runner().update(new io.github.str4ng3r.common.Update().from("users")
+                    .setColumnsValuesToUpdate(v -> v.put("role", "x"))
+                    .where("email = :e", p -> p.put("e", email))));
+            assertEquals("the write told the provider which table changed", Arrays.asList("users"), invalidated);
+            assertTrue(store.isEmpty());
+        }
+    }
 }

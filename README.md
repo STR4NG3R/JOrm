@@ -9,7 +9,7 @@ Designed for environments where heavy ORMs are not ideal:
 - ⚡ Lightweight APIs
 - 🎯 Applications that require direct SQL control
 
-> **Less than 120KB. Single lightweight dependency, built on JDBC.**
+> **Less than 150KB. Single lightweight dependency, built on JDBC.**
 
 ---
 
@@ -17,7 +17,7 @@ Designed for environments where heavy ORMs are not ideal:
 
 | Feature | Description |
 |---|---|
-| 🪶 Lightweight | Less than 120KB jar |
+| 🪶 Lightweight | Less than 150KB jar |
 | 🔗 Single dependency | Only the zero-dependency query builder, on top of JDBC |
 | 🔨 Query Builder | Fluent API for SELECT, INSERT, UPDATE, DELETE |
 | 🗺️ Auto mapping | Automatic entity mapping via annotations |
@@ -1342,103 +1342,90 @@ List<UserDao> users = new Runner<UserDao>(connection)
 
 ## Caching
 
-JOrm does not include a built-in cache layer. This is intentional — caching strategy depends heavily on your infrastructure, consistency requirements, and data access patterns. A generic cache baked into an ORM tends to create more problems than it solves.
-
-For applications that need query result caching, the recommended approach is to handle it at the service layer using a dedicated cache like **Redis**:
+`Jorm` can keep the result of a query in a cache, so the same query with the same parameters does not reach the database again. It is opt-in per query: only `cachedSelect` uses it.
 
 ```java
-public List<UserDao> getUsers(String role) {
-    String cacheKey = "users:role:" + role;
-
-    // try cache first
-    List<UserDao> cached = redis.get(cacheKey, List.class);
-    if (cached != null) return cached;
-
-    // miss — query the database
-    List<UserDao> users = new Runner<UserDao>(connection)
-            .select(selector, UserDao.class);
-
-    redis.set(cacheKey, users, Duration.ofMinutes(5));
-    return users;
-}
-```
-
-This approach gives you full control over:
-- **TTL** per query type
-- **Cache invalidation** on write operations
-- **Consistency model** (cache-aside, write-through, etc.)
-- **Serialization format** (JSON, MessagePack, etc.)
-
-### Cache keys that include the parameters
-
-Building the key by hand (`"users:role:" + role`) breaks as soon as a query has more filters: forget one parameter and two different queries share an entry. A safer key is built from the query itself. A `Selector` already knows its tables, its SQL and the values bound to it, so the key can be derived from them:
-
-```java
-public static String key(Class<?> type, Selector selector) throws InvalidSqlGenerationException {
-    SqlParameter query = selector.getSqlAndParameters();
-    return String.join(",", selector.getTableNames()) + "|" + type.getName()
-            + "|" + query.getSql() + "|" + query.getListParameters();
-}
-// users|app.UserDao|SELECT id, name FROM users WHERE role = ?|[admin]
-```
-
-The same query with another value (`role = 'user'`), another `IN` list or another entity type gets another key. This is a small in-memory cache that uses it; swap the map for Redis or Caffeine if you need to share it between instances:
-
-```java
-public class QueryCache {
-    private static final class Entry {
-        final Object value;
-        final long expiresAt;
-        Entry(Object value, long expiresAt) { this.value = value; this.expiresAt = expiresAt; }
-    }
-
-    private final ConcurrentHashMap<String, Entry> entries = new ConcurrentHashMap<>();
-    private final long ttlMs;
-
-    public QueryCache(long ttlMs) { this.ttlMs = ttlMs; }
-
-    /** The cached value if it is still fresh, otherwise what the loader returns (which is then cached). */
-    @SuppressWarnings("unchecked")
-    public <V> V get(String key, Callable<V> loader) throws Exception {
-        Entry hit = entries.get(key);
-        if (hit != null && hit.expiresAt > System.currentTimeMillis()) return (V) hit.value;
-        V value = loader.call();
-        entries.put(key, new Entry(value, System.currentTimeMillis() + ttlMs));
-        return value;
-    }
-
-    /** Drops every entry whose query touched the table (joins included). */
-    public void invalidate(String table) {
-        entries.keySet().removeIf(k ->
-                Arrays.asList(k.substring(0, k.indexOf('|')).split(",")).contains(table));
-    }
-}
-```
-
-```java
-QueryCache cache = new QueryCache(60_000);
-
 Selector selector = new Selector()
         .select("users", "id", "name", "email")
         .where("role = :role", p -> p.put("role", role));
 
-List<UserDao> users = cache.get(
-        key(UserDao.class, selector),
-        () -> jorm.read(db -> db.<UserDao>runner().select(selector, UserDao.class)));
-
-// after a write to users has committed
-cache.invalidate("users");
+List<UserDao> users = jorm.cachedSelect(selector, UserDao.class);                       // default TTL
+List<UserDao> fresh = jorm.cachedSelect(selector, UserDao.class, Duration.ofSeconds(5)); // TTL for this query
 ```
 
-Things to know:
+The first call runs the query (on a [replica](#let-jorm-manage-the-connections-pool-and-read-replicas) when there are any) and stores the rows. The next ones come from the cache until the TTL passes or a write invalidates them.
 
-- **Invalidate after the commit**, not before: otherwise a concurrent read can cache the old data again.
-- A cached list is shared between callers, so treat the entities in it as read-only.
-- The key uses the text of each parameter (`toString`). Standard values (numbers, strings, dates, UUIDs) are fine; for your own objects, make sure `toString` includes everything that matters.
-- Options that are not part of the SQL, such as `Runner.withDeleted(...)`, are not in the key. Add them to it if you use both modes on the same query.
-- With several application instances an in-memory cache can serve stale data after a write on another instance. Use a shared cache (Redis) or a short TTL.
+**The key includes the parameters.** It is built from the query itself: tables, entity type, generated SQL and bound values.
 
-JOrm's [Metrics](#metrics) can help you identify which queries are worth caching — start with the ones showing high average duration or frequent slow query flags.
+```
+users|app.UserDao|SELECT id, name, email FROM users WHERE role = ?|[admin]
+```
+
+`role = 'user'`, another `IN (...)` list (or the same one in another order) or another entity type is another entry.
+
+### Invalidation
+
+Writes made through `Jorm` drop the cached queries of the tables they touched, right after they commit:
+
+```java
+jorm.write(db -> db.<UserDao>runner().update(update));   // drops every cached query that read "users"
+
+jorm.inTransaction(db -> {
+    db.<UserDao>runner().insert(UserDao.class, user);
+    db.<OrderDao>runner().insert(OrderDao.class, order);
+});                                                       // after the commit: drops "users" and "orders"
+```
+
+- A transaction that rolls back invalidates nothing. A query with a join is dropped when any of its tables is written.
+- Insert, update, delete and batch insert made with `db.runner()` are tracked. Raw SQL on `db.connection()`, another application or a migration are not: call `jorm.invalidateCache("users")` for those (or `jorm.clearCache()`).
+- With read replicas, a replica that lags can put an old row back in the cache just after an invalidation. Use a short TTL for those queries, or read them with `write(...)`.
+
+### Choosing where it lives: `setCache`
+
+With no setup, the first `cachedSelect` creates an internal in-memory cache (60 s TTL, 1000 entries, least recently used evicted first). To change it, pass a callback to `setCache`:
+
+```java
+jorm.setCache(cache -> cache.ttl(Duration.ofMinutes(5)).maxEntries(10_000));   // internal cache, tuned
+```
+
+To use Redis or Caffeine, register the provider in the same callback. Both libraries are optional: JOrm does not bring them, add the one you use to your project.
+
+```java
+// Caffeine: com.github.ben-manes.caffeine:caffeine (2.9.x for Java 8, 3.x for Java 11+)
+jorm.setCache(cache -> cache.provider(CaffeineCacheProvider.create(Duration.ofMinutes(5), 10_000)));
+
+// Redis: redis.clients:jedis (4.x). Shared between application instances.
+JedisPool pool = new JedisPool("localhost", 6379);
+jorm.setCache(cache -> cache.provider(new RedisCacheProvider(pool)));
+```
+
+- **Caffeine** expires entries with the policy of the cache you build; `CaffeineCacheProvider(Cache)` takes one you configured yourself.
+- **Redis** stores each entry with a TTL and keeps one Redis set per table, which is how a write drops exactly the affected queries. Keys start with `jorm:` (change it in the constructor). Rows are written with Java serialization, so the **entities must implement `Serializable`**; for JSON or another format pass your own `Serializer`.
+
+**Any other cache.** Register three functions instead of a provider:
+
+```java
+Map<String, Object> store = new ConcurrentHashMap<>();
+
+jorm.setCache(cache -> cache
+        .get(key -> store.get(key))                                   // null when absent
+        .put((key, rows, ttlMs, tables) -> store.put(key, rows))      // tables: what the query read
+        .invalidate(table -> store.clear())                           // drop what read this table
+        .onError(e -> log.warn("cache failed", e)));                  // optional
+```
+
+`get`, `put` and `invalidate` are required (`clear` is optional and only used by `clearCache()`), and you cannot mix them with `provider(...)`. Implementing the `CacheProvider` interface is the same thing in one class.
+
+### Things to know
+
+- **A cache that fails never fails the query.** If Redis is down, the error goes to `onError` (it prints to `System.err` by default) and the query runs on the database.
+- The list a hit returns is shared and read-only; treat the entities in it as read-only too.
+- The key uses the text of each parameter (`toString`). Numbers, strings, dates and UUIDs are fine; for your own objects, make sure `toString` includes everything that matters.
+- Options that are not part of the SQL, such as `Runner.withDeleted(...)`, are not in the key. `cachedSelect` always uses the default.
+- Only `select` queries are cached, not paginated ones (`selectPaginated`, `selectCursor`).
+- The in-memory cache is per application instance. With several instances, a write on one does not invalidate the others: use Redis or a short TTL.
+
+JOrm's [Metrics](#metrics) can help you identify which queries are worth caching: start with the ones showing high average duration or frequent slow query flags.
 
 ---
 
@@ -1452,7 +1439,7 @@ JOrm does not try to abstract SQL away. It gives you:
 - **Built-in metrics** without any extra dependency
 - A **near-zero startup cost** — no reflection scanning, no proxy generation, no context initialization
 
-Because of its **< 120KB footprint** and **single lightweight dependency**, JOrm is especially well-suited for:
+Because of its **< 150KB footprint** and **single lightweight dependency**, JOrm is especially well-suited for:
 
 - AWS Lambda and other FaaS platforms where cold start time matters
 - Microservices that need a small, auditable dependency tree

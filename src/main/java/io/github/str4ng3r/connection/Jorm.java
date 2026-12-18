@@ -1,5 +1,8 @@
 package io.github.str4ng3r.connection;
 
+import io.github.str4ng3r.cache.CacheSettings;
+import io.github.str4ng3r.cache.QueryCache;
+import io.github.str4ng3r.common.Selector;
 import io.github.str4ng3r.sql.Runner;
 
 import java.io.IOException;
@@ -9,7 +12,9 @@ import java.sql.SQLException;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
+import java.time.Duration;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.Consumer;
 
 /**
  * Opens, pools and closes the connections for you, from {@code jorm.properties}.
@@ -36,6 +41,10 @@ import java.util.concurrent.atomic.AtomicInteger;
  * behind the primary, so a read that must see a write you just made belongs in {@code write}.
  * A replica that fails to connect is skipped for {@code replica-retry-ms}; when none is available
  * the read goes to the primary unless {@code fallback-to-primary=false}.
+ *
+ * <p>{@link #cachedSelect} keeps the result of a query in a cache (internal, Caffeine, Redis...,
+ * see {@link #setCache}). The writes made through this class drop the cached queries of the tables
+ * they touched, right after they commit.
  */
 public final class Jorm implements AutoCloseable {
 
@@ -70,6 +79,7 @@ public final class Jorm implements AutoCloseable {
     private final boolean fallbackToPrimary;
     private final long replicaRetryMs;
     private final AtomicInteger next = new AtomicInteger();
+    private volatile QueryCache cache;
 
     Jorm(JormConfig config, ConnectionPool.Factory primary, List<ConnectionPool.Factory> replicas,
          int maxSize, long timeoutMs, boolean fallbackToPrimary, long replicaRetryMs) {
@@ -138,14 +148,19 @@ public final class Jorm implements AutoCloseable {
     /** Runs {@code work} on a replica (or the primary when there are none) and returns its result. */
     public <R> R read(Work<R> work) throws SQLException {
         try (Connection c = readConnection()) {
-            return call(work, c);
+            return call(work, new Session(c));
         }
     }
 
     /** Runs {@code work} on the primary and returns its result. Each statement auto-commits. */
     public <R> R write(Work<R> work) throws SQLException {
         try (Connection c = connection()) {
-            return call(work, c);
+            Session session = new Session(c);
+            try {
+                return call(work, session);
+            } finally {
+                invalidate(session); // each statement auto-committed, even if a later one failed
+            }
         }
     }
 
@@ -168,8 +183,10 @@ public final class Jorm implements AutoCloseable {
             }
             c.setAutoCommit(false);
             try {
-                R result = call(work, c);
+                Session session = new Session(c);
+                R result = call(work, session);
                 c.commit();
+                invalidate(session); // only after the commit, and never when it was rolled back
                 return result;
             } catch (SQLException e) {
                 rollbackQuietly(c, e);
@@ -241,6 +258,73 @@ public final class Jorm implements AutoCloseable {
         throw new SQLException("No read replica is available");
     }
 
+    // -------------------------------------------------------------------------
+    // Cache
+    // -------------------------------------------------------------------------
+
+    /**
+     * Chooses where cached queries live. The callback receives the settings: set a provider, or
+     * register your own {@code get}/{@code put}/{@code invalidate} functions, or set nothing to use
+     * the internal in-memory cache.
+     *
+     * <pre>
+     * jorm.setCache(cache -&gt; cache.ttl(Duration.ofMinutes(5)));
+     * jorm.setCache(cache -&gt; cache.provider(new RedisCacheProvider(jedisPool)));
+     * </pre>
+     *
+     * Without calling this, the first {@link #cachedSelect} creates the internal cache with a 60
+     * second TTL and 1000 entries. Calling it again replaces the cache (the old one is not cleared).
+     */
+    public Jorm setCache(Consumer<CacheSettings> settings) {
+        this.cache = QueryCache.from(settings);
+        return this;
+    }
+
+    /**
+     * Runs {@code selector} on a replica (or the primary when there are none) and caches the rows.
+     * The same query with other parameters is another entry. The list is shared: do not modify it
+     * or the entities in it.
+     */
+    public <T> List<T> cachedSelect(Selector selector, Class<T> type) throws SQLException {
+        return cachedSelect(selector, type, null);
+    }
+
+    /** Same, with a TTL for this query instead of the default one. */
+    public <T> List<T> cachedSelect(Selector selector, Class<T> type, Duration ttl) throws SQLException {
+        return cache().select(selector, type, ttl == null ? 0 : ttl.toMillis(),
+                () -> read(db -> db.<T>runner().select(selector, type)));
+    }
+
+    /**
+     * Drops the cached queries that read these tables. {@code write} and {@code transaction} already
+     * do it for what they write through {@code db.runner()}; use this for changes made another way
+     * (raw SQL, another application, a migration).
+     */
+    public void invalidateCache(String... tables) {
+        cache().invalidate(java.util.Arrays.asList(tables));
+    }
+
+    /** Drops every cached query. */
+    public void clearCache() throws Exception {
+        cache().clear();
+    }
+
+    private QueryCache cache() {
+        QueryCache current = cache;
+        if (current != null) return current;
+        synchronized (this) {
+            if (cache == null) setCache(s -> { });
+            return cache;
+        }
+    }
+
+    private void invalidate(Session session) {
+        QueryCache current = cache; // nothing to do if no query was ever cached
+        if (current == null) return;
+        java.util.Set<String> tables = session.writtenTables();
+        if (!tables.isEmpty()) current.invalidate(tables);
+    }
+
     @Override
     public void close() {
         primary.pool.close();
@@ -249,9 +333,9 @@ public final class Jorm implements AutoCloseable {
 
     // -------------------------------------------------------------------------
 
-    private static <R> R call(Work<R> work, Connection c) throws SQLException {
+    private static <R> R call(Work<R> work, Session session) throws SQLException {
         try {
-            return work.apply(new Session(c));
+            return work.apply(session);
         } catch (SQLException e) {
             throw e;
         } catch (Exception e) {
