@@ -590,4 +590,238 @@ public abstract class AbstractDialectTest {
         }
         assertEquals(expected, seen);
     }
+
+    // -------------------------------------------------------------------------
+    // Migrations
+    // -------------------------------------------------------------------------
+
+    /** Compiles a generated migration source file and instantiates it. */
+    private static io.github.str4ng3r.migration.Migration compileMigration(java.nio.file.Path file) throws Exception {
+        javax.tools.JavaCompiler compiler = javax.tools.ToolProvider.getSystemJavaCompiler();
+        java.nio.file.Path out = java.nio.file.Files.createTempDirectory("jorm-mig-classes");
+        String libs = new java.io.File(io.github.str4ng3r.migration.Migration.class
+                .getProtectionDomain().getCodeSource().getLocation().toURI()).getPath();
+        int rc = compiler.run(null, null, null, "-classpath", libs, "-d", out.toString(), file.toString());
+        assertEquals("generated migration must compile", 0, rc);
+        String className = file.getFileName().toString().replace(".java", "");
+        java.net.URLClassLoader loader = new java.net.URLClassLoader(
+                new java.net.URL[]{out.toUri().toURL()}, AbstractDialectTest.class.getClassLoader());
+        return (io.github.str4ng3r.migration.Migration) loader.loadClass(className).getDeclaredConstructor().newInstance();
+    }
+
+    @Test
+    public void w1_generateRunAndRevertMigrations() throws Exception {
+        Connection c = getConnection();
+        java.nio.file.Path dir = java.nio.file.Files.createTempDirectory("jorm-mig");
+        io.github.str4ng3r.migration.MigrationRunner runner = new io.github.str4ng3r.migration.MigrationRunner(c);
+
+        // 1. table missing -> CREATE TABLE
+        java.nio.file.Path f1 = io.github.str4ng3r.migration.MigrationGenerator
+                .generate(c, "CreateMigProducts", dir, null, dao.MigProduct.class);
+        assertNotNull(f1);
+        io.github.str4ng3r.migration.Migration m1 = compileMigration(f1);
+        assertEquals(Arrays.asList(m1.name()), runner.pending(Arrays.asList(m1)));
+        assertEquals(Arrays.asList(m1.name()), runner.run(m1));
+        assertTrue("running twice does nothing", runner.run(m1).isEmpty());
+        assertTrue(io.github.str4ng3r.migration.MigrationGenerator.diff(c, dao.MigProduct.class).isEmpty());
+        assertNull("nothing to generate when schema matches",
+                io.github.str4ng3r.migration.MigrationGenerator.generate(c, "Noop", dir, null, dao.MigProduct.class));
+
+        try (java.sql.Statement st = c.createStatement()) {
+            st.executeUpdate("INSERT INTO mig_products (name) VALUES ('kept')");
+        }
+
+        // 2. entity gained a field -> ADD COLUMN only, rows survive
+        Thread.sleep(5);
+        io.github.str4ng3r.migration.SchemaDiff d2 = io.github.str4ng3r.migration.MigrationGenerator
+                .diff(c, dao.MigProductV2.class);
+        assertEquals(1, d2.getUp().size());
+        assertTrue(d2.getUp().get(0).startsWith("ALTER TABLE mig_products ADD"));
+        java.nio.file.Path f2 = io.github.str4ng3r.migration.MigrationGenerator
+                .generate(c, "AddPrice", dir, null, dao.MigProductV2.class);
+        io.github.str4ng3r.migration.Migration m2 = compileMigration(f2);
+        assertEquals(Arrays.asList(m2.name()), runner.run(m1, m2));
+        assertEquals(Arrays.asList(m1.name(), m2.name()), runner.applied());
+        try (java.sql.Statement st = c.createStatement();
+             java.sql.ResultSet rs = st.executeQuery("SELECT name, price FROM mig_products")) {
+            assertTrue(rs.next());
+            assertEquals("kept", rs.getString(1));
+            assertNull(rs.getObject(2));
+        }
+
+        // 3. revert one by one
+        assertEquals(m2.name(), runner.revert(m1, m2));
+        assertFalse(io.github.str4ng3r.migration.MigrationGenerator.diff(c, dao.MigProductV2.class).isEmpty());
+        assertEquals(m1.name(), runner.revert(m1, m2));
+        assertFalse(io.github.str4ng3r.migration.MigrationGenerator.diff(c, dao.MigProduct.class).isEmpty());
+        assertTrue(runner.applied().isEmpty());
+        assertNull(runner.revert(m1, m2));
+    }
+
+    @Test
+    public void w2_failedMigrationIsNotRecordedAndStopsTheRun() throws Exception {
+        Connection c = getConnection();
+        io.github.str4ng3r.migration.MigrationRunner runner = new io.github.str4ng3r.migration.MigrationRunner(c);
+        final boolean[] secondRan = {false};
+        io.github.str4ng3r.migration.Migration bad = new io.github.str4ng3r.migration.Migration() {
+            public void up(io.github.str4ng3r.migration.MigrationContext ctx) { throw new IllegalStateException("boom"); }
+            public void down(io.github.str4ng3r.migration.MigrationContext ctx) { }
+            public String name() { return "Bad1800000000001"; }
+        };
+        io.github.str4ng3r.migration.Migration after = new io.github.str4ng3r.migration.Migration() {
+            public void up(io.github.str4ng3r.migration.MigrationContext ctx) { secondRan[0] = true; }
+            public void down(io.github.str4ng3r.migration.MigrationContext ctx) { }
+            public String name() { return "After1800000000002"; }
+        };
+        try {
+            runner.run(after, bad); // given out of order on purpose
+            fail("expected SQLException");
+        } catch (SQLException e) {
+            assertTrue(e.getMessage().contains("Bad1800000000001"));
+        }
+        assertFalse(secondRan[0]);
+        assertTrue(runner.applied().isEmpty());
+        assertTrue(c.getAutoCommit());
+    }
+
+    @Test
+    public void w3_createWritesAnEmptyCompilableMigration() throws Exception {
+        java.nio.file.Path dir = java.nio.file.Files.createTempDirectory("jorm-mig");
+        java.nio.file.Path f = io.github.str4ng3r.migration.MigrationGenerator.create("seed data", dir, null);
+        assertTrue(f.getFileName().toString().matches("Seeddata\\d{13}\\.java"));
+        io.github.str4ng3r.migration.Migration m = compileMigration(f);
+        io.github.str4ng3r.migration.MigrationRunner runner = new io.github.str4ng3r.migration.MigrationRunner(getConnection());
+        assertEquals(Arrays.asList(m.name()), runner.run(m));
+        assertEquals(m.name(), runner.revert(m));
+    }
+
+    private List<String> orderSnapshot() throws Exception {
+        List<String> out = new ArrayList<>();
+        for (dao.MigOrder o : new Runner<dao.MigOrder>(getConnection()).select(
+                new Selector().select("mig_orders", "id", "name", "status").orderBy("id", Order.ASC),
+                dao.MigOrder.class))
+            out.add(o.getId() + "|" + o.getName() + "|" + o.getStatus());
+        return out;
+    }
+
+    @Test
+    public void w4_refactorTableCopyingDeletingAndDroppingColumns() throws Exception {
+        Connection c = getConnection();
+        io.github.str4ng3r.migration.MigrationRunner runner = new io.github.str4ng3r.migration.MigrationRunner(c);
+
+        // original table, created from its entity
+        java.nio.file.Path dir = java.nio.file.Files.createTempDirectory("jorm-mig");
+        io.github.str4ng3r.migration.Migration create = compileMigration(
+                io.github.str4ng3r.migration.MigrationGenerator.generate(c, "CreateMigOrders", dir, null, dao.MigOrder.class));
+        runner.run(create);
+
+        Runner<dao.MigOrder> orders = new Runner<>(c);
+        orders.insert(dao.MigOrder.class, new dao.MigOrder("a", "active"));
+        orders.insert(dao.MigOrder.class, new dao.MigOrder("b", "inactive"));
+        orders.insert(dao.MigOrder.class, new dao.MigOrder("c", "active"));
+        orders.insert(dao.MigOrder.class, new dao.MigOrder("d", "inactive"));
+        List<String> before = orderSnapshot();
+        assertEquals(4, before.size());
+        String[] b = before.get(1).split("\\|");
+        String[] d = before.get(3).split("\\|");
+
+        io.github.str4ng3r.migration.Migration refactor = new common.ArchiveInactiveOrders1800000000010();
+        assertEquals(Arrays.asList(refactor.name()), runner.run(create, refactor));
+
+        // active rows stayed, inactive ones moved with their original ids
+        List<String> kept = new ArrayList<>();
+        for (dao.MigOrderSlim o : new Runner<dao.MigOrderSlim>(c).select(
+                new Selector().select("mig_orders", "id", "name").orderBy("id", Order.ASC), dao.MigOrderSlim.class))
+            kept.add(o.getName());
+        assertEquals(Arrays.asList("a", "c"), kept);
+
+        List<String> archived = new ArrayList<>();
+        for (dao.MigOrderArchive o : new Runner<dao.MigOrderArchive>(c).select(
+                new Selector().select("mig_orders_archive", "orderId", "name").orderBy("orderId", Order.ASC),
+                dao.MigOrderArchive.class))
+            archived.add(o.getOrderId() + "|" + o.getName());
+        assertEquals(Arrays.asList(b[0] + "|b", d[0] + "|d"), archived);
+
+        // the column is really gone: the entity that still has it needs it added back
+        io.github.str4ng3r.migration.SchemaDiff stillHasStatus =
+                io.github.str4ng3r.migration.MigrationGenerator.diff(c, dao.MigOrder.class);
+        assertEquals(1, stillHasStatus.getUp().size());
+        assertTrue(stillHasStatus.getUp().get(0).contains("status"));
+        assertTrue(io.github.str4ng3r.migration.MigrationGenerator.diff(c, dao.MigOrderSlim.class).isEmpty());
+
+        // revert restores the same rows, ids included, and removes the archive
+        assertEquals(refactor.name(), runner.revert(create, refactor));
+        assertEquals(before, orderSnapshot());
+        assertTrue(io.github.str4ng3r.migration.MigrationGenerator.diff(c, dao.MigOrder.class).isEmpty());
+        assertTrue(io.github.str4ng3r.migration.MigrationGenerator.diff(c, dao.MigOrderArchive.class)
+                .getUp().get(0).startsWith("CREATE TABLE"));
+
+        assertEquals(create.name(), runner.revert(create, refactor)); // cleanup
+        assertTrue(runner.applied().isEmpty());
+    }
+
+    @Test
+    public void w5_commandLineAndRunOnStartupDriveTheConfiguredPackage() throws Exception {
+        Connection c = getConnection();
+        java.nio.file.Path dir = java.nio.file.Files.createTempDirectory("jorm-cli");
+        java.util.Properties p = new java.util.Properties();
+        p.setProperty("jorm.migrations.package", "testmigrations");
+        p.setProperty("jorm.migrations.directory", dir.toString());
+        p.setProperty("jorm.entities", "dao.MigProduct");
+        io.github.str4ng3r.migration.MigrationConfig off = io.github.str4ng3r.migration.MigrationConfig.from(p);
+        p.setProperty("jorm.migrations.run-on-startup", "true");
+        io.github.str4ng3r.migration.MigrationConfig on = io.github.str4ng3r.migration.MigrationConfig.from(p);
+
+        // run-on-startup=false: the application boot does nothing
+        assertTrue(io.github.str4ng3r.migration.Migrations.runOnStartup(off, c).isEmpty());
+        assertEquals("[ ] CreateMigThings1800000000100\n", cli(off, c, "show").out);
+
+        // ...but the command still runs them
+        assertEquals("Executed CreateMigThings1800000000100\n", cli(off, c, "run").out);
+        assertEquals("[X] CreateMigThings1800000000100\n", cli(off, c, "show").out);
+        assertEquals("No migrations are pending\n", cli(off, c, "run").out);
+
+        // run-on-startup=true: boot applies what is pending, and nothing when up to date
+        assertEquals("Reverted CreateMigThings1800000000100\n", cli(off, c, "revert").out);
+        assertEquals(Arrays.asList("CreateMigThings1800000000100"),
+                io.github.str4ng3r.migration.Migrations.runOnStartup(on, c));
+        assertTrue(io.github.str4ng3r.migration.Migrations.runOnStartup(on, c).isEmpty());
+        assertEquals("Reverted CreateMigThings1800000000100\n", cli(off, c, "revert").out);
+        assertEquals("No migrations to revert\n", cli(off, c, "revert").out);
+
+        // create / generate write into the configured directory
+        Cli created = cli(off, c, "create", "Seed");
+        assertEquals(0, created.code);
+        Cli generated = cli(off, c, "generate", "CreateProducts");
+        assertEquals(0, generated.code);
+        List<String> files = new ArrayList<>();
+        try (java.util.stream.Stream<java.nio.file.Path> s = java.nio.file.Files.list(dir)) {
+            s.forEach(f -> files.add(f.getFileName().toString()));
+        }
+        assertEquals(2, files.size());
+        for (String f : files)
+            if (f.startsWith("CreateProducts"))
+                assertTrue(new String(java.nio.file.Files.readAllBytes(dir.resolve(f)), "UTF-8")
+                        .contains("CREATE TABLE mig_products"));
+
+        // errors: exit code 1
+        assertEquals(1, cli(off, c, "nonsense").code);
+        assertEquals(1, cli(off, c, "create").code);
+        assertTrue(cli(off, c).out.startsWith("Usage"));
+    }
+
+    private static class Cli {
+        int code;
+        String out;
+    }
+
+    private static Cli cli(io.github.str4ng3r.migration.MigrationConfig config, Connection c, String... args) {
+        java.io.ByteArrayOutputStream bytes = new java.io.ByteArrayOutputStream();
+        java.io.PrintStream ps = new java.io.PrintStream(bytes);
+        Cli r = new Cli();
+        r.code = io.github.str4ng3r.migration.MigrationCli.execute(config, c, args, ps);
+        ps.flush();
+        r.out = bytes.toString().replace("\r\n", "\n");
+        return r;
+    }
 }
