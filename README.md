@@ -11,7 +11,7 @@ Designed for environments where heavy ORMs are not ideal:
 - ⚡ Lightweight APIs
 - 🎯 Applications that require direct SQL control
 
-> **Less than 150KB. Single lightweight dependency, built on JDBC.**
+> **Less than 160KB. Single lightweight dependency, built on JDBC.**
 
 ---
 
@@ -19,7 +19,7 @@ Designed for environments where heavy ORMs are not ideal:
 
 | Feature | Description |
 |---|---|
-| 🪶 Lightweight | Less than 150KB jar |
+| 🪶 Lightweight | Less than 160KB jar |
 | 🔗 Single dependency | Only the zero-dependency query builder, on top of JDBC |
 | 🔨 Query Builder | Fluent API for SELECT, INSERT, UPDATE, DELETE |
 | 🗺️ Auto mapping | Automatic entity mapping via annotations |
@@ -124,14 +124,28 @@ public class UserDao {
 
 ## [SELECT](#table-of-contents)
 
+The entity already knows its table and columns, so a select only needs the filter:
+
+```java
+Runner<UserDao> users = new Runner<>(connection);
+
+List<UserDao> all    = users.select(UserDao.class);
+List<UserDao> admins = users.select(UserDao.class, s -> s.where("role = :role", "role", "admin"));
+
+Optional<UserDao> one   = users.findById(UserDao.class, 1);
+Optional<UserDao> alice = users.selectOne(UserDao.class, s -> s.where("email = :email", "email", "alice@example.com"));
+```
+
+`select(UserDao.class, filter)` builds `SELECT id, name, email, role, password, createdAt, updatedAt, deletedAt FROM users` from the annotations (`EntitySelector.of(UserDao.class)` gives that `Selector` if you want it yourself), and the filter adds `where`, `orderBy`, `groupBy`... to it. `selectOne` returns an empty `Optional` when there is no row and fails when there is more than one.
+
+`where("id = :id", "id", 1)` is the short form of `where("id = :id", p -> p.put("id", 1))` for a single parameter, and `where("deletedAt IS NULL")` takes none. Use the lambda when a criteria has several parameters.
+
+For joins, aggregates or only some columns, write the `Selector`:
+
 ```java
 Selector selector = new Selector()
-        .select("users",
-                "id", "name", "email", "role",
-                "updatedAt as \"updatedAt\"",
-                "createdAt as \"createdAt\"",
-                "deletedAt as \"deletedAt\"")
-        .where("id = :id", p -> p.put("id", 1));
+        .select("users", "id", "name", "email", "role")
+        .where("id = :id", "id", 1);
 
 List<UserDao> users = new Runner<UserDao>(connection)
         .select(selector, UserDao.class);
@@ -161,19 +175,14 @@ public class UserDao {
     @Column String email;
 
     // define the mapper once, reuse everywhere
-    public static final Function<ResultSet, UserDao> MAPPER = rs -> {
-        try {
-            return new UserDao(
-                    rs.getInt("id"),
-                    rs.getString("name").toUpperCase(), // custom conversion
-                    rs.getString("email")
-            );
-        } catch (SQLException e) {
-            throw new RuntimeException(e);
-        }
-    };
+    public static final RowMapper<UserDao> MAPPER = rs -> new UserDao(
+            rs.getInt("id"),
+            rs.getString("name").toUpperCase(), // custom conversion
+            rs.getString("email"));
 }
 ```
+
+A `RowMapper` may throw `SQLException`, so it needs no `try/catch`. Mappers written as `Function<ResultSet, T>` before it existed still work.
 
 ```java
 // reuse across different selectors without repeating the lambda
@@ -181,6 +190,7 @@ List<UserDao> users  = runner.select(selectorA, UserDao.MAPPER);
 List<UserDao> admins = runner.select(selectorB, UserDao.MAPPER);
 
 Page<UserDao> page = runner.selectPaginated(1, 10, selector, UserDao.MAPPER);
+Optional<UserDao> one = runner.selectOne(selectorC, UserDao.MAPPER);
 ```
 
 This keeps mapping logic in one place without coupling the entity to the ORM — `UserDao` remains a plain object, the mapper is just a static field.
@@ -192,6 +202,10 @@ This keeps mapping logic in one place without coupling the entity to the ORM —
 ```java
 Page<UserDao> page = new Runner<UserDao>(connection)
         .selectPaginated(1, 10, selector, UserDao.class);
+
+// or built from the entity; the dialect is read from the connection
+Page<UserDao> admins = new Runner<UserDao>(connection)
+        .selectPaginated(1, 10, UserDao.class, s -> s.where("role = :role", "role", "admin").orderBy("id", Order.ASC));
 
 List<UserDao> users = page.getData();
 ```
@@ -459,13 +473,10 @@ new Runner<Void>(connection)
 ### [Query Builder](#table-of-contents)
 
 ```java
-new Runner<Void>(connection)
-        .delete(
-                new Delete()
-                        .from("users")
-                        .where("id = :id", p -> p.put("id", 1)),
-                false // false = soft delete, true = hard delete
-        );
+Runner<Void> runner = new Runner<>(connection);
+
+runner.delete(new Delete().from("users").where("id = :id", "id", 1));      // soft delete when the entity has @DeletedAt
+runner.hardDelete(new Delete().from("users").where("id = :id", "id", 1));  // always a real DELETE
 ```
 
 ### [Entity](#table-of-contents)
@@ -474,9 +485,11 @@ new Runner<Void>(connection)
 UserDao user = new UserDao();
 user.setId(1);
 
-new Runner<UserDao>(connection)
-        .delete(user, false);
+new Runner<UserDao>(connection).delete(user);       // soft delete by @Id
+new Runner<UserDao>(connection).hardDelete(user);   // real DELETE by @Id
 ```
+
+`delete(x, boolean hardDelete)` still works but is deprecated: a bare `true` or `false` says nothing to whoever reads the call.
 
 ---
 
@@ -489,7 +502,7 @@ Add `@DeletedAt` to your entity and JOrm handles the rest transparently.
 Timestamp deletedAt;
 ```
 
-When `hardDelete = false`, JOrm executes an UPDATE instead of DELETE:
+`delete(...)` then executes an UPDATE instead of DELETE (use `hardDelete(...)` to really remove the row):
 
 ```sql
 UPDATE users SET deletedAt = NOW() WHERE id = ?
@@ -518,16 +531,13 @@ public static Selector userQuery(String name, String lastName, String postalCode
             .join(Join.INNER, "addresses as a",    "a.id = ua.addressId");
 
     if (name != null)
-        selector.andWhere("u.name LIKE CONCAT('%', :name, '%')",
-                p -> p.put("name", name));
+        selector.andWhere("u.name LIKE CONCAT('%', :name, '%')", "name", name);
 
     if (lastName != null)
-        selector.andWhere("u.lastName LIKE CONCAT('%', :lastName, '%')",
-                p -> p.put("lastName", lastName));
+        selector.andWhere("u.lastName LIKE CONCAT('%', :lastName, '%')", "lastName", lastName);
 
     if (postalCode != null)
-        selector.andWhere("a.cp = :cp",
-                p -> p.put("cp", postalCode));
+        selector.andWhere("a.cp = :cp", "cp", postalCode);
 
     return selector;
 }
@@ -544,7 +554,7 @@ Bind a `Collection` to a named parameter and JOrm expands it to one `?` per elem
 ```java
 Selector selector = new Selector()
         .select("users", "id", "name", "email")
-        .where("id IN (:ids)", p -> p.put("ids", Arrays.asList(1, 2, 3)));
+        .where("id IN (:ids)", "ids", Arrays.asList(1, 2, 3));
 
 List<UserDao> users = new Runner<UserDao>(connection)
         .select(selector, UserDao.class);
@@ -618,14 +628,12 @@ try {
 A batch of sales is waiting in `sales_pool`. In one transaction the code reads the amounts, calculates the average in Java, saves it in `sales_summary` and takes the batch out of the pool. This one uses [`Jorm`](#let-jorm-manage-the-connections-pool-and-read-replicas), which commits when the lambda returns and rolls back when it throws; with your own connection, use `Runner.transaction` the same way.
 
 ```java
-public double processBatch(Jorm jorm, String batch) throws SQLException {
+public double processBatch(Jorm jorm, String batch) {
     return jorm.transaction(tx -> {
 
         // 1. read the amounts of the batch
         List<SaleDao> sales = tx.select(
-                new Selector()
-                        .select("sale_amounts", "amount")
-                        .where("batch = :batch", p -> p.put("batch", batch)),
+                new Selector().select("sale_amounts", "amount").where("batch = :batch", "batch", batch),
                 SaleDao.class);
         if (sales.isEmpty())
             throw new IllegalStateException("Batch " + batch + " has no sales");
@@ -640,9 +648,7 @@ public double processBatch(Jorm jorm, String batch) throws SQLException {
                 new SalesSummaryDao(batch, average, sales.size()));
 
         // 4. take the batch out of the pool
-        int removed = tx.delete(
-                new Delete().from("sales_pool").where("batch = :batch", p -> p.put("batch", batch)),
-                true); // hard delete
+        int removed = tx.hardDelete(new Delete().from("sales_pool").where("batch = :batch", "batch", batch));
         if (removed != 1)
             throw new IllegalStateException("Batch " + batch + " was not in the pool");
 
@@ -651,7 +657,7 @@ public double processBatch(Jorm jorm, String batch) throws SQLException {
 }
 ```
 
-**If any step fails, the whole transaction is rolled back, as `ROLLBACK` does in SQL.** Here, a batch with sales that is not in the pool fails at step 4: the summary inserted in step 3 is undone as well, and the caller gets an `SQLException` whose cause is the `IllegalStateException`. Nothing is left half done: either the summary is saved *and* the batch leaves the pool, or neither happens.
+**If any step fails, the whole transaction is rolled back, as `ROLLBACK` does in SQL.** Here, a batch with sales that is not in the pool fails at step 4: the summary inserted in step 3 is undone as well, and the caller gets that same `IllegalStateException`. Nothing is left half done: either the summary is saved *and* the batch leaves the pool, or neither happens.
 
 ---
 
@@ -774,9 +780,8 @@ public class ArchiveInactiveOrders1800000000010 implements Migration {
             archive.insert(OrderArchiveDao.class, new OrderArchiveDao(row.getId(), row.getName()));
 
         // 3. delete them from the original, checking that nothing else was touched
-        int deleted = new Runner<OrderSummaryDao>(c).delete(
-                new Delete().from("orders").where("status = :status", p -> p.put("status", "inactive")),
-                true); // hard delete
+        int deleted = new Runner<OrderSummaryDao>(c).hardDelete(
+                new Delete().from("orders").where("status = :status", "status", "inactive"));
         if (deleted != inactive.size())
             throw new IllegalStateException("Copied " + inactive.size() + " rows but deleted " + deleted);
 
@@ -915,19 +920,21 @@ Create one `Jorm` when the application starts, share it between threads, and clo
 ```java
 Jorm jorm = Jorm.fromProperties();      // reads jorm.properties
 
-List<UserDao> users = jorm.select(selector, UserDao.class);
-Page<UserDao> page  = jorm.selectPaginated(1, 10, selector, UserDao.class);
-jorm.insert(UserDao.class, user);
+List<UserDao> admins    = jorm.select(UserDao.class, s -> s.where("role = :role", "role", "admin"));
+Optional<UserDao> user  = jorm.findById(UserDao.class, 1);
+List<UserDao> users     = jorm.select(selector, UserDao.class);
+Page<UserDao> page      = jorm.selectPaginated(1, 10, selector, UserDao.class);
+jorm.insert(UserDao.class, newUser);
 jorm.update(update);
-jorm.delete(delete, true);
+jorm.delete(delete);                    // soft delete; hardDelete(delete) for a real DELETE
 
 jorm.close();                           // on shutdown
 ```
 
 | Method | Node |
 |---|---|
-| `select`, `selectPaginated`, `selectCursor` | a replica (round robin), or the primary when there are none |
-| `insert`, `update`, `delete` | primary; each statement auto-commits |
+| `select`, `selectOne`, `findById`, `selectPaginated`, `selectCursor` | a replica (round robin), or the primary when there are none |
+| `insert`, `update`, `delete`, `hardDelete` | primary; each statement auto-commits |
 | `primary().select(...)` (and the rest) | primary, for a read that must see a write you just made |
 | `transaction(tx -> ...)` / `inTransaction(tx -> ...)` | primary, one connection for the whole lambda |
 | `connection()` / `readConnection()` | a pooled connection you close yourself, e.g. for a `MigrationRunner` |
@@ -945,7 +952,20 @@ jorm.inTransaction(tx -> {              // commit when it returns, rollback when
 jorm.transaction(Runner.ISOLATION.SERIALIZABLE, tx -> { ... });   // with an isolation level
 ```
 
-`transaction` returns what the lambda returns; `inTransaction` is the same for a lambda that returns nothing. Do not keep `tx` after the lambda ends. `tx.connection()` gives the raw `Connection` of the transaction for plain JDBC (do not close or commit it). If the lambda throws something that is not an `SQLException`, it is wrapped in one, as in `Runner.transaction`.
+`transaction` returns what the lambda returns; `inTransaction` is the same for a lambda that returns nothing. Do not keep `tx` after the lambda ends. `tx.connection()` gives the raw `Connection` of the transaction for plain JDBC (do not close or commit it).
+
+**Errors are unchecked.** `Jorm` and `tx` throw `JormException` (a `RuntimeException`) instead of `SQLException` and the query builder exceptions, so methods that use them need no `throws` clause. The database error is kept as the cause:
+
+```java
+try {
+    jorm.insert(UserDao.class, user);
+} catch (JormException e) {
+    SQLException sql = e.getSQLException();   // null when the error did not come from the database
+    if (sql != null && "23505".equals(sql.getSQLState())) { /* duplicate key (PostgreSQL) */ }
+}
+```
+
+Inside `transaction`, an unchecked exception thrown by your lambda (for example an `IllegalStateException`) rolls the transaction back and reaches the caller unchanged; a checked one is wrapped in a `JormException`. `Runner` keeps its checked exceptions, so existing code that uses it does not change.
 
 ### [Returning a value: a payload built from several queries](#table-of-contents)
 
@@ -956,22 +976,15 @@ public class BatchReport {
     // batch, summary (may be null), sales, batchesWaiting; constructor and getters omitted
 }
 
-public BatchReport report(Jorm jorm, String batch) throws SQLException, InvalidSqlGenerationException {
-    List<SalesSummaryDao> summary = jorm.select(
-            new Selector()
-                    .select("sales_summary", "batch", "average", "salesCount")
-                    .where("batch = :batch", p -> p.put("batch", batch)),
-            SalesSummaryDao.class);
+public BatchReport report(Jorm jorm, String batch) {
+    SalesSummaryDao summary = jorm.selectOne(SalesSummaryDao.class, s -> s.where("batch = :batch", "batch", batch))
+            .orElse(null);
 
-    List<SaleDao> sales = jorm.select(
-            new Selector()
-                    .select("sale_amounts", "amount")
-                    .where("batch = :batch", p -> p.put("batch", batch)),
-            SaleDao.class);
+    List<SaleDao> sales = jorm.select(SaleDao.class, s -> s.where("batch = :batch", "batch", batch));
 
-    int waiting = jorm.select(new Selector().select("sales_pool", "batch"), SalesPoolDao.class).size();
+    int waiting = jorm.select(SalesPoolDao.class).size();
 
-    return new BatchReport(batch, summary.isEmpty() ? null : summary.get(0), sales, waiting);
+    return new BatchReport(batch, summary, sales, waiting);
 }
 ```
 
@@ -980,7 +993,7 @@ Each call takes and returns its own connection and sees the data committed at th
 ```java
 BatchReport report = jorm.transaction(Runner.ISOLATION.REPEATABLE_READ, tx -> {
     tx.insert(SalesPoolDao.class, new SalesPoolDao("NEXT"));
-    int waiting = tx.select(new Selector().select("sales_pool", "batch"), SalesPoolDao.class).size();
+    int waiting = tx.select(SalesPoolDao.class).size();
     return new BatchReport("NEXT", null, new ArrayList<>(), waiting);
 });
 ```
@@ -1019,7 +1032,7 @@ jorm.datasource.fallback-to-primary=true            # read from the primary when
 
 ```java
 @Bean(destroyMethod = "close")
-public Jorm jorm() throws IOException {
+public Jorm jorm() {
     return Jorm.fromProperties();
 }
 ```
@@ -1398,10 +1411,11 @@ List<UserDao> users = new Runner<UserDao>(connection)
 ```java
 Selector selector = new Selector()
         .select("users", "id", "name", "email")
-        .where("role = :role", p -> p.put("role", role));
+        .where("role = :role", "role", role);
 
 List<UserDao> users = jorm.cachedSelect(selector, UserDao.class);                       // default TTL
 List<UserDao> fresh = jorm.cachedSelect(selector, UserDao.class, Duration.ofSeconds(5)); // TTL for this query
+List<UserDao> admins = jorm.cachedSelect(UserDao.class, s -> s.where("role = :role", "role", "admin")); // from the entity
 ```
 
 The first call runs the query (on a [replica](#let-jorm-manage-the-connections-pool-and-read-replicas) when there are any) and stores the rows. The next ones come from the cache until the TTL passes or a write invalidates them.
@@ -1490,7 +1504,7 @@ JOrm does not try to abstract SQL away. It gives you:
 - **Built-in metrics** without any extra dependency
 - A **near-zero startup cost** — no reflection scanning, no proxy generation, no context initialization
 
-Because of its **< 150KB footprint** and **single lightweight dependency**, JOrm is especially well-suited for:
+Because of its **< 160KB footprint** and **single lightweight dependency**, JOrm is especially well-suited for:
 
 - AWS Lambda and other FaaS platforms where cold start time matters
 - Microservices that need a small, auditable dependency tree
