@@ -621,6 +621,18 @@ millisecond timestamp (that is the execution order), and applied migrations are 
 
 ### Create an empty migration
 
+From the terminal, in the root of your Maven project (needs `jorm.migrations.package` in [`jorm.properties`](#configuration-file-and-command-line)):
+
+```bash
+mvn -q compile exec:java \
+  -Dexec.mainClass=io.github.str4ng3r.migration.MigrationCli \
+  -Dexec.args="create SeedRoles"
+```
+
+`scripts/jorm-migrate.sh` in this repository wraps that command, so you can copy it into your project and run `./jorm-migrate.sh create SeedRoles` (it also takes `generate`, `run`, `revert` and `show`; set `JORM_CONFIG=/path/to/file.properties` to use another config file). Either way it writes `SeedRoles1734486834000.java` in the configured directory.
+
+From code:
+
 ```java
 MigrationGenerator.create("SeedRoles", Paths.get("src/main/java/app/migrations"), "app.migrations");
 // writes SeedRoles1734486834000.java
