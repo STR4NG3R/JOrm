@@ -7,6 +7,8 @@ import io.github.str4ng3r.exceptions.InvalidSqlGenerationException;
 import java.sql.*;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Optional;
+import java.util.function.Consumer;
 import java.util.function.Function;
 
 public class Runner<T> extends CommonRunner {
@@ -197,15 +199,21 @@ public class Runner<T> extends CommonRunner {
         return meta != null ? meta.columnDeletedAt : null;
     }
 
-    public List<T> select(Selector selector, Function<ResultSet, T> consumer)
+    /** Manual mapping; the mapper may throw {@link SQLException}, so it needs no try/catch. */
+    public List<T> select(Selector selector, RowMapper<T> mapper)
             throws InvalidSqlGenerationException, SQLException {
         applySoftDelete(selector);
         return jdbcUtils.query(selector, getConnection(), alias, rs -> {
             ArrayList<T> list = new ArrayList<>();
             while (rs.next())
-                list.add(consumer.apply(rs));
+                list.add(mapper.map(rs));
             return list;
         });
+    }
+
+    public List<T> select(Selector selector, Function<ResultSet, T> consumer)
+            throws InvalidSqlGenerationException, SQLException {
+        return select(selector, RowMapper.of(consumer));
     }
 
     public List<T> select(Selector selector, Class<T> clazz) throws SQLException, InvalidSqlGenerationException {
@@ -231,7 +239,7 @@ public class Runner<T> extends CommonRunner {
     }
 
     public OffsetPage<T> selectPaginated(int currentPage, int pageSize, Selector selector,
-            Function<ResultSet, T> consumer)
+            RowMapper<T> mapper)
             throws SQLException, InvalidSqlGenerationException, InvalidCurrentPageException {
         SqlParameter sqlParameter = selector.getSqlAndParameters();
         int count = jdbcUtils.getCount(getConnection(), selector, sqlParameter, alias);
@@ -239,10 +247,16 @@ public class Runner<T> extends CommonRunner {
         List<T> data = jdbcUtils.query(sqlParameter, getConnection(), alias, rs -> {
             ArrayList<T> list = new ArrayList<>();
             while (rs.next())
-                list.add(consumer.apply(rs));
+                list.add(mapper.map(rs));
             return list;
         });
         return new OffsetPage<>(sqlParameter, data);
+    }
+
+    public OffsetPage<T> selectPaginated(int currentPage, int pageSize, Selector selector,
+            Function<ResultSet, T> consumer)
+            throws SQLException, InvalidSqlGenerationException, InvalidCurrentPageException {
+        return selectPaginated(currentPage, pageSize, selector, RowMapper.of(consumer));
     }
 
     /**
@@ -294,6 +308,11 @@ public class Runner<T> extends CommonRunner {
      */
     public CursorPage<T> selectCursor(int pageSize, String cursor, Selector selector,
             Function<ResultSet, T> consumer) throws InvalidSqlGenerationException, SQLException {
+        return selectCursor(pageSize, cursor, selector, RowMapper.of(consumer));
+    }
+
+    public CursorPage<T> selectCursor(int pageSize, String cursor, Selector selector,
+            RowMapper<T> mapper) throws InvalidSqlGenerationException, SQLException {
         applySoftDelete(selector);
         List<String> labels = cursorLabels(selector);
         CursorPage.Counter counter = cursorCounter(selector);
@@ -310,7 +329,7 @@ public class Runner<T> extends CommonRunner {
                     hasNext = true;
                     break;
                 }
-                data.add(consumer.apply(rs));
+                data.add(mapper.map(rs));
                 if (data.size() == pageSize) {
                     lastValues = new ArrayList<>();
                     for (int i = 0; i < labels.size(); i++)
@@ -434,6 +453,87 @@ public class Runner<T> extends CommonRunner {
         }
     }
 
+    // -------------------------------------------------------------------------
+    // Selects built from the entity: no table or column list to write
+    // -------------------------------------------------------------------------
+
+    private Constants.SqlDialect dialect;
+
+    /** The dialect of this runner's database, read once from the connection (needed for pagination). */
+    private Constants.SqlDialect dialect() throws SQLException {
+        if (dialect == null) {
+            String product = getConnection().getMetaData().getDatabaseProductName().toLowerCase();
+            if (product.contains("oracle")) dialect = Constants.SqlDialect.Oracle;
+            else if (product.contains("mysql") || product.contains("mariadb")) dialect = Constants.SqlDialect.Mysql;
+            else if (product.contains("postgres")) dialect = Constants.SqlDialect.Postgres;
+            else dialect = Constants.SqlDialect.Sql;
+        }
+        return dialect;
+    }
+
+    /**
+     * {@link EntitySelector#of} with the dialect of this connection and the filter applied.
+     * {@code filter} may be null.
+     */
+    private Selector selectorFor(Class<T> clazz, Consumer<Selector> filter) throws SQLException {
+        Selector selector = EntitySelector.of(clazz).setDialect(dialect());
+        if (filter != null) filter.accept(selector);
+        return selector;
+    }
+
+    /** Every row of the entity's table: {@code SELECT <all mapped columns> FROM <table>}. */
+    public List<T> select(Class<T> clazz) throws SQLException, InvalidSqlGenerationException {
+        return select(selectorFor(clazz, null), clazz);
+    }
+
+    /**
+     * The entity's columns and table, with the filter you add:
+     * {@code select(UserDao.class, s -> s.where("role = :role", "role", "admin"))}.
+     */
+    public List<T> select(Class<T> clazz, Consumer<Selector> filter) throws SQLException, InvalidSqlGenerationException {
+        return select(selectorFor(clazz, filter), clazz);
+    }
+
+    public OffsetPage<T> selectPaginated(int currentPage, int pageSize, Class<T> clazz, Consumer<Selector> filter)
+            throws SQLException, InvalidSqlGenerationException, InvalidCurrentPageException {
+        return selectPaginated(currentPage, pageSize, selectorFor(clazz, filter), clazz);
+    }
+
+    /** The filter must add the {@code orderBy}, ending in a unique column (see {@link #selectCursor(int, String, Selector, Class)}). */
+    public CursorPage<T> selectCursor(int pageSize, String cursor, Class<T> clazz, Consumer<Selector> filter)
+            throws SQLException, InvalidSqlGenerationException {
+        return selectCursor(pageSize, cursor, selectorFor(clazz, filter), clazz);
+    }
+
+    /**
+     * The only row of the query, or empty when there is none.
+     *
+     * @throws SQLException when the query returns more than one row
+     */
+    public Optional<T> selectOne(Selector selector, Class<T> clazz) throws SQLException, InvalidSqlGenerationException {
+        return single(select(selector, clazz));
+    }
+
+    public Optional<T> selectOne(Selector selector, RowMapper<T> mapper) throws SQLException, InvalidSqlGenerationException {
+        return single(select(selector, mapper));
+    }
+
+    public Optional<T> selectOne(Class<T> clazz, Consumer<Selector> filter) throws SQLException, InvalidSqlGenerationException {
+        return single(select(selectorFor(clazz, filter), clazz));
+    }
+
+    /** The row whose {@code @Id} is {@code id}, or empty. */
+    public Optional<T> findById(Class<T> clazz, Object id) throws SQLException, InvalidSqlGenerationException {
+        String idColumn = EntitySelector.idColumn(clazz);
+        return selectOne(clazz, s -> s.where(idColumn + " = :id", "id", id));
+    }
+
+    private static <T> Optional<T> single(List<T> rows) throws SQLException {
+        if (rows.size() > 1)
+            throw new SQLException("Expected at most one row, but the query returned " + rows.size());
+        return rows.isEmpty() ? Optional.<T>empty() : Optional.ofNullable(rows.get(0));
+    }
+
     public int update(Update update) throws InvalidSqlGenerationException, SQLException {
         SqlParameter sqlParameter = update.getSqlAndParameters();
         jormLogger.info(sqlParameter.toString());
@@ -476,11 +576,41 @@ public class Runner<T> extends CommonRunner {
     }
 
     /**
-     * Deletes rows matching the given Delete builder.
-     * When hardDelete is false and the target table has a @DeletedAt column,
-     * querybuilder4j rewrites the DELETE as an UPDATE that stamps deletedAt.
+     * Deletes the rows of the builder. When the table's entity has a {@code @DeletedAt} column it is
+     * a soft delete ({@code UPDATE ... SET deletedAt = now}); otherwise a real {@code DELETE}.
      */
+    public int delete(Delete delete) throws InvalidSqlGenerationException, SQLException {
+        return deleteRows(delete, false);
+    }
+
+    /** Deletes the rows of the builder with a real {@code DELETE}, even when the entity has {@code @DeletedAt}. */
+    public int hardDelete(Delete delete) throws InvalidSqlGenerationException, SQLException {
+        return deleteRows(delete, true);
+    }
+
+    /** Soft delete of the entity by its {@code @Id} when it has {@code @DeletedAt}, real delete otherwise. */
+    public int delete(T entity) throws InvalidSqlGenerationException, SQLException {
+        return deleteEntity(entity, false);
+    }
+
+    /** Real {@code DELETE} of the entity by its {@code @Id}. */
+    public int hardDelete(T entity) throws InvalidSqlGenerationException, SQLException {
+        return deleteEntity(entity, true);
+    }
+
+    /** @deprecated use {@link #delete(Delete)} or {@link #hardDelete(Delete)}. */
+    @Deprecated
     public int delete(Delete delete, boolean hardDelete) throws InvalidSqlGenerationException, SQLException {
+        return deleteRows(delete, hardDelete);
+    }
+
+    /** @deprecated use {@link #delete(Object)} or {@link #hardDelete(Object)}. */
+    @Deprecated
+    public int delete(T data, boolean hardDelete) throws InvalidSqlGenerationException, SQLException {
+        return deleteEntity(data, hardDelete);
+    }
+
+    private int deleteRows(Delete delete, boolean hardDelete) throws InvalidSqlGenerationException, SQLException {
         if (!hardDelete) {
             // Resolve the entity's @DeletedAt column from the registry using the
             // target table name provided by jsqb (no SQL string parsing), then let
@@ -503,7 +633,7 @@ public class Runner<T> extends CommonRunner {
         }
     }
 
-    public int delete(T data, boolean hardDelete) throws InvalidSqlGenerationException, SQLException {
+    private int deleteEntity(T data, boolean hardDelete) throws InvalidSqlGenerationException, SQLException {
         Mapper<T> mapper = mapper();
         EntityMetaData processedEntity = mapper.mapFromEntity(data);
         String table = ScannerEntity.createKey(processedEntity.tableName, processedEntity.db, processedEntity.schema);

@@ -96,8 +96,9 @@ public class JormClusterTest {
         try {
             jorm.readConnection();
             fail();
-        } catch (SQLException e) {
+        } catch (io.github.str4ng3r.JormException e) {
             assertEquals("node is down", e.getMessage());
+            assertEquals("node is down", e.getSQLException().getMessage());
         }
         a.down = false; // it is retried even inside the retry window, since nothing else is left
         assertEquals("PooledConnection[replica 1]", nodeOf(jorm, true));
@@ -150,8 +151,9 @@ public class JormClusterTest {
         try {
             call.run();
             fail("the fake node should have refused the statement");
-        } catch (SQLException e) {
+        } catch (io.github.str4ng3r.JormException e) {
             assertTrue(e.getMessage(), e.getMessage().contains("fake node"));
+            assertNotNull("the SQLException is kept as the cause", e.getSQLException());
         }
     }
 
@@ -179,9 +181,8 @@ public class JormClusterTest {
                 throw new IllegalStateException("boom");
             });
             fail();
-        } catch (SQLException e) {
-            assertEquals("boom", e.getMessage());
-            assertTrue(e.getCause() instanceof IllegalStateException);
+        } catch (IllegalStateException e) {
+            assertEquals("unchecked exceptions reach the caller unchanged", "boom", e.getMessage());
         }
         assertEquals(0, primary.only().commits.get());
         assertTrue(primary.only().rollbacks.get() >= 1);
@@ -189,17 +190,21 @@ public class JormClusterTest {
     }
 
     @Test
-    public void sqlExceptionsPassThroughUnchanged() throws Exception {
-        Jorm jorm = cluster(new FakeNode(), true, 1000);
-        final SQLException original = new SQLException("constraint");
+    public void checkedExceptionsAreWrappedKeepingTheOriginalAsCause() throws Exception {
+        FakeNode primary = new FakeNode();
+        Jorm jorm = cluster(primary, true, 1000);
+        final SQLException original = new SQLException("constraint", "23505");
         try {
             jorm.transaction(tx -> {
                 throw original;
             });
             fail();
-        } catch (SQLException e) {
-            assertSame(original, e);
+        } catch (io.github.str4ng3r.JormException e) {
+            assertSame(original, e.getCause());
+            assertSame(original, e.getSQLException());
+            assertEquals("23505", e.getSQLException().getSQLState());
         }
+        assertTrue(primary.only().rollbacks.get() >= 1);
         assertEquals(0, jorm.primaryInUse());
     }
 
@@ -226,7 +231,7 @@ public class JormClusterTest {
         try {
             jorm.connection();
             fail();
-        } catch (SQLException e) {
+        } catch (io.github.str4ng3r.JormException e) {
             assertTrue(e.getMessage().contains("closed"));
         }
     }

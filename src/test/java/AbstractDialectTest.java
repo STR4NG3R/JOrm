@@ -852,8 +852,8 @@ public abstract class AbstractDialectTest {
                     throw new IllegalStateException("boom");
                 });
                 fail("expected the exception to propagate");
-            } catch (SQLException e) {
-                assertTrue(e.getCause() instanceof IllegalStateException);
+            } catch (IllegalStateException e) {
+                assertEquals("boom", e.getMessage());
             }
 
             assertEquals(1, jorm.select(SelectTest.userByEmail(dialect(), "pool-committed@example.com"), UserDao.class).size());
@@ -911,7 +911,7 @@ public abstract class AbstractDialectTest {
     // -------------------------------------------------------------------------
 
     /** The same steps as the README example. Returns the average of the batch. */
-    private static double processBatch(io.github.str4ng3r.connection.Jorm jorm, String batch) throws SQLException {
+    private static double processBatch(io.github.str4ng3r.connection.Jorm jorm, String batch) {
         return jorm.transaction(tx -> {
             // 1. read the amounts of the batch
             List<dao.SaleDao> sales = tx.select(
@@ -929,10 +929,7 @@ public abstract class AbstractDialectTest {
                     new dao.SalesSummaryDao(batch, average, sales.size()));
 
             // 4. take the batch out of the pool
-            int removed = tx.delete(
-                    new io.github.str4ng3r.common.Delete().from("sales_pool")
-                            .where("batch = :batch", p -> p.put("batch", batch)),
-                    true);
+            int removed = tx.hardDelete(new io.github.str4ng3r.common.Delete().from("sales_pool").where("batch = :batch", "batch", batch));
             if (removed != 1) throw new IllegalStateException("Batch " + batch + " was not in the pool");
 
             return average;
@@ -940,22 +937,15 @@ public abstract class AbstractDialectTest {
     }
 
     /** The same code as the README example: one payload built from three queries. */
-    private static dao.BatchReport report(io.github.str4ng3r.connection.Jorm jorm, String batch) throws Exception {
-        List<dao.SalesSummaryDao> summary = jorm.select(
-                new Selector()
-                        .select("sales_summary", "batch", "average", "salesCount")
-                        .where("batch = :batch", p -> p.put("batch", batch)),
-                dao.SalesSummaryDao.class);
+    private static dao.BatchReport report(io.github.str4ng3r.connection.Jorm jorm, String batch) {
+        dao.SalesSummaryDao summary = jorm.selectOne(dao.SalesSummaryDao.class, s -> s.where("batch = :batch", "batch", batch))
+                .orElse(null);
 
-        List<dao.SaleDao> sales = jorm.select(
-                new Selector()
-                        .select("sale_amounts", "amount")
-                        .where("batch = :batch", p -> p.put("batch", batch)),
-                dao.SaleDao.class);
+        List<dao.SaleDao> sales = jorm.select(dao.SaleDao.class, s -> s.where("batch = :batch", "batch", batch));
 
-        int waiting = jorm.select(new Selector().select("sales_pool", "batch"), dao.SalesPoolDao.class).size();
+        int waiting = jorm.select(dao.SalesPoolDao.class).size();
 
-        return new dao.BatchReport(batch, summary.isEmpty() ? null : summary.get(0), sales, waiting);
+        return new dao.BatchReport(batch, summary, sales, waiting);
     }
 
     @Test
@@ -997,8 +987,7 @@ public abstract class AbstractDialectTest {
             try {
                 processBatch(jorm, "BROKEN");
                 fail("expected the transaction to fail");
-            } catch (SQLException e) {
-                assertTrue(e.getCause() instanceof IllegalStateException);
+            } catch (IllegalStateException e) {
                 assertTrue(e.getMessage().contains("was not in the pool"));
             }
             assertEquals(0, jorm.select(
@@ -1022,7 +1011,7 @@ public abstract class AbstractDialectTest {
                     ? Runner.ISOLATION.SERIALIZABLE : Runner.ISOLATION.REPEATABLE_READ;
             dao.BatchReport inside = jorm.transaction(isolation, tx -> {
                 tx.insert(dao.SalesPoolDao.class, new dao.SalesPoolDao("NEXT"));
-                int waiting = tx.select(new Selector().select("sales_pool", "batch"), dao.SalesPoolDao.class).size();
+                int waiting = tx.select(dao.SalesPoolDao.class).size();
                 return new dao.BatchReport("NEXT", null, new ArrayList<dao.SaleDao>(), waiting);
             });
             assertEquals(1, inside.getBatchesWaiting());
@@ -1079,7 +1068,7 @@ public abstract class AbstractDialectTest {
                     throw new IllegalStateException("boom");
                 });
                 fail();
-            } catch (SQLException expected) {
+            } catch (IllegalStateException expected) {
             }
             assertEquals("Raw", cachedName(jorm, email, SelectTest.userByEmail(dialect(), email)));
 
@@ -1132,6 +1121,181 @@ public abstract class AbstractDialectTest {
                     .where("email = :e", p -> p.put("e", email)));
             assertEquals("the write told the provider which table changed", Arrays.asList("users"), invalidated);
             assertTrue(store.isEmpty());
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Less verbose API (1.6.0)
+    // -------------------------------------------------------------------------
+
+    /** A mapper that calls ResultSet methods directly: no try/catch needed. */
+    private static final io.github.str4ng3r.sql.RowMapper<UserDao> USER_MAPPER =
+            rs -> new UserDao(rs.getInt("id"), rs.getString("name"), rs.getString("role"), rs.getString("email"));
+
+    private io.github.str4ng3r.connection.Jorm jorm() {
+        return io.github.str4ng3r.connection.Jorm.fromConfig(io.github.str4ng3r.connection.JormConfig.from(datasource()));
+    }
+
+    @Test
+    public void x1_rowMapperNeedsNoTryCatch() throws Exception {
+        Selector byId = SelectTest.getUserById(dialect(), 1);
+        List<UserDao> viaRunner = new Runner<UserDao>(getConnection())
+                .select(byId, rs -> new UserDao(rs.getInt("id"), rs.getString("name"), rs.getString("role"), rs.getString("email")));
+        assertEquals(1, viaRunner.size());
+        assertEquals(Integer.valueOf(1), viaRunner.get(0).getId());
+
+        try (io.github.str4ng3r.connection.Jorm jorm = jorm()) {
+            List<UserDao> viaJorm = jorm.select(SelectTest.getUserById(dialect(), 1), USER_MAPPER);
+            assertEquals(viaRunner.get(0).getEmail(), viaJorm.get(0).getEmail());
+
+            Page<UserDao> page = jorm.selectPaginated(1, 3, SelectTest.allUsers(dialect()).orderBy("id", Order.ASC), USER_MAPPER);
+            assertEquals(3, page.getData().size());
+
+            CursorPage<UserDao> cursor = jorm.selectCursor(2, null, usersBy("id", false), USER_MAPPER);
+            assertEquals(2, cursor.getData().size());
+            assertTrue(cursor.hasNext());
+
+            // a Function written before RowMapper existed still works
+            java.util.function.Function<java.sql.ResultSet, UserDao> old = rs -> {
+                try {
+                    return new UserDao(rs.getInt("id"), rs.getString("name"), rs.getString("role"), rs.getString("email"));
+                } catch (SQLException e) {
+                    throw new RuntimeException(e);
+                }
+            };
+            assertEquals(viaRunner.get(0).getEmail(), jorm.select(SelectTest.getUserById(dialect(), 1), old).get(0).getEmail());
+        }
+    }
+
+    @Test
+    public void x2_selectOneAndFindById() throws Exception {
+        try (io.github.str4ng3r.connection.Jorm jorm = jorm()) {
+            java.util.Optional<UserDao> one = jorm.findById(UserDao.class, 1);
+            assertTrue(one.isPresent());
+            assertEquals(Integer.valueOf(1), one.get().getId());
+            assertNotNull("timestamps are mapped without aliases", one.get().getCreatedAt());
+
+            assertFalse(jorm.findById(UserDao.class, -1).isPresent());
+
+            String email = one.get().getEmail();
+            assertEquals(Integer.valueOf(1), jorm.selectOne(UserDao.class, s -> s.where("email = :e", "e", email)).get().getId());
+            assertEquals(Integer.valueOf(1), jorm.selectOne(SelectTest.userByEmail(dialect(), email), UserDao.class).get().getId());
+            assertEquals(email, jorm.selectOne(SelectTest.getUserById(dialect(), 1), USER_MAPPER).get().getEmail());
+
+            try {
+                jorm.selectOne(UserDao.class, null); // the whole table
+                fail("more than one row must fail");
+            } catch (io.github.str4ng3r.JormException e) {
+                assertTrue(e.getMessage(), e.getMessage().contains("at most one row"));
+            }
+        }
+        // the same on Runner, with its checked exceptions
+        Runner<UserDao> runner = new Runner<>(getConnection());
+        assertEquals(Integer.valueOf(2), runner.findById(UserDao.class, 2).get().getId());
+        try {
+            runner.selectOne(UserDao.class, null);
+            fail();
+        } catch (SQLException e) {
+            assertTrue(e.getMessage().contains("at most one row"));
+        }
+    }
+
+    @Test
+    public void x3_selectsBuiltFromTheEntity() throws Exception {
+        assertEquals("SELECT id, name, email, role, password, createdAt, updatedAt, deletedAt FROM users",
+                io.github.str4ng3r.sql.EntitySelector.of(UserDao.class).getSqlAndParameters().getSql().trim()
+                        .replaceAll("\\s+", " "));
+
+        try (io.github.str4ng3r.connection.Jorm jorm = jorm()) {
+            int total = jorm.select(SelectTest.allUsers(dialect()), UserDao.class).size();
+            assertEquals(total, jorm.select(UserDao.class).size());
+
+            List<UserDao> first = jorm.select(UserDao.class, s -> s.where("id = :id", "id", 1));
+            assertEquals(1, first.size());
+            assertNotNull(first.get(0).getName());
+
+            // pagination needs the dialect: detected from the connection
+            Page<UserDao> page = jorm.selectPaginated(2, 3, UserDao.class, s -> s.orderBy("id", Order.ASC));
+            assertEquals(3, page.getData().size());
+            assertEquals(Integer.valueOf(total), page.getCount());
+            List<UserDao> all = jorm.select(UserDao.class, s -> s.orderBy("id", Order.ASC));
+            assertEquals(all.get(3).getId(), page.getData().get(0).getId());
+
+            // cursor pagination walks every row exactly once
+            List<Integer> walked = new ArrayList<>();
+            String cursor = null;
+            for (int guard = 0; guard < 100; guard++) {
+                CursorPage<UserDao> p = jorm.selectCursor(4, cursor, UserDao.class, s -> s.orderBy("id", Order.ASC));
+                for (UserDao u : p.getData()) walked.add(u.getId());
+                if (!p.hasNext()) break;
+                cursor = p.getNextCursor();
+            }
+            assertEquals(total, walked.size());
+            assertEquals(total, new java.util.HashSet<>(walked).size());
+
+            // cached select built from the entity
+            assertEquals(1, jorm.cachedSelect(UserDao.class, s -> s.where("id = :id", "id", 1)).size());
+        }
+
+        // and on Runner
+        assertEquals(1, new Runner<UserDao>(getConnection()).select(UserDao.class, s -> s.where("id = :id", "id", 1)).size());
+    }
+
+    @Test
+    public void x4_deleteIsSoftAndHardDeleteIsReal() throws Exception {
+        try (io.github.str4ng3r.connection.Jorm jorm = jorm()) {
+            jorm.insert(UserDao.class, InsertTest.newUser("Soft", "x4-soft@example.com"));
+            jorm.insert(UserDao.class, InsertTest.newUser("Hard", "x4-hard@example.com"));
+            jorm.insert(UserDao.class, InsertTest.newUser("SoftEntity", "x4-soft-entity@example.com"));
+            jorm.insert(UserDao.class, InsertTest.newUser("HardEntity", "x4-hard-entity@example.com"));
+
+            // builder: soft by default because UserDao has @DeletedAt
+            assertEquals(1, jorm.delete(new io.github.str4ng3r.common.Delete().from("users").where("email = :e", "e", "x4-soft@example.com")));
+            UserDao soft = jorm.selectOne(UserDao.class, s -> s.where("email = :e", "e", "x4-soft@example.com")).get();
+            assertNotNull("the row stays, stamped", soft.getDeletedAt());
+
+            assertEquals(1, jorm.hardDelete(new io.github.str4ng3r.common.Delete().from("users").where("email = :e", "e", "x4-hard@example.com")));
+            assertFalse(jorm.selectOne(UserDao.class, s -> s.where("email = :e", "e", "x4-hard@example.com")).isPresent());
+
+            // entity
+            UserDao softEntity = jorm.selectOne(UserDao.class, s -> s.where("email = :e", "e", "x4-soft-entity@example.com")).get();
+            assertEquals(1, jorm.delete(softEntity));
+            assertNotNull(jorm.findById(UserDao.class, softEntity.getId()).get().getDeletedAt());
+
+            UserDao hardEntity = jorm.selectOne(UserDao.class, s -> s.where("email = :e", "e", "x4-hard-entity@example.com")).get();
+            assertEquals(1, jorm.hardDelete(hardEntity));
+            assertFalse(jorm.findById(UserDao.class, hardEntity.getId()).isPresent());
+
+            // inside a transaction too
+            jorm.insert(UserDao.class, InsertTest.newUser("Tx", "x4-tx@example.com"));
+            int removed = jorm.transaction(tx -> tx.hardDelete(
+                    new io.github.str4ng3r.common.Delete().from("users").where("email = :e", "e", "x4-tx@example.com")));
+            assertEquals(1, removed);
+        }
+    }
+
+    /** No throws clause: every Jorm method is unchecked. */
+    private static int countUsers(io.github.str4ng3r.connection.Jorm jorm) {
+        return jorm.select(UserDao.class).size();
+    }
+
+    @Test
+    public void x5_jormErrorsAreUncheckedAndKeepTheSqlException() throws Exception {
+        try (io.github.str4ng3r.connection.Jorm jorm = jorm()) {
+            assertTrue(countUsers(jorm) > 0);
+            try {
+                jorm.select(new Selector().select("no_such_table", "id"), UserDao.class);
+                fail();
+            } catch (io.github.str4ng3r.JormException e) {
+                assertNotNull("the database error is the cause", e.getSQLException());
+            }
+            try {
+                jorm.insert(UserDao.class, InsertTest.newUser("Dup", SelectTest.class.getSimpleName() + "-dup@example.com"));
+                jorm.insert(UserDao.class, InsertTest.newUser("Dup", SelectTest.class.getSimpleName() + "-dup@example.com"));
+                fail("email is UNIQUE");
+            } catch (io.github.str4ng3r.JormException e) {
+                assertNotNull(e.getSQLException().getSQLState());
+            }
         }
     }
 }

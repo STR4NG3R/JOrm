@@ -3,6 +3,44 @@
 All notable changes to JOrm are documented here. The section of each version is also used as the
 notes of its GitHub Release.
 
+## [1.6.0] - 2026-12-18
+
+Less code for the same queries. `Runner` keeps working as before; the changes that are not
+backwards compatible are only in `Jorm` (released in 1.4.0 and 1.5.0).
+
+### Added
+
+- **Selects built from the entity.** `select(UserDao.class)`, `select(UserDao.class, s -> s.where(...))`,
+  `selectPaginated(page, size, UserDao.class, filter)` and `selectCursor(size, cursor, UserDao.class, filter)`
+  take the table and the columns from the annotations, so the `Selector` only carries the filter.
+  `EntitySelector.of(UserDao.class)` returns that `Selector`. The dialect for pagination is read
+  from the connection.
+- **One row.** `selectOne(...)` returns an `Optional` and fails when the query returns more than
+  one row; `findById(UserDao.class, id)` looks the row up by its `@Id`.
+- **`RowMapper<T>`**: a mapper that may throw `SQLException`, so it needs no `try/catch`. It is a
+  `Function<ResultSet, T>`, and every method that took a `Function` still does.
+- **`delete(...)` / `hardDelete(...)`** for a `Delete` builder or an entity, instead of
+  `delete(x, true/false)`.
+- `where(criteria, name, value)` and `where(criteria)` for a criteria with one parameter or none,
+  from querybuilder4j 1.4.0 (also `andWhere`, `having`, `andHaving`).
+- `Jorm.cachedSelect(UserDao.class, filter)`.
+- `JormException`, with `getSQLException()` to reach the database error.
+
+### Changed (breaking, `Jorm` only)
+
+- `Jorm`, `jorm.primary()` and the `tx` of `transaction` throw the unchecked `JormException`
+  instead of `SQLException`, `InvalidSqlGenerationException`, `InvalidCurrentPageException` and
+  `IllegalAccessException`. `Jorm.fromProperties()`, `connection()`, `readConnection()` and
+  `clearCache()` too. Code that caught `SQLException` around `Jorm` should catch `JormException`.
+- In `transaction` / `inTransaction`, an unchecked exception thrown by the lambda reaches the caller
+  unchanged after the rollback (it was wrapped in an `SQLException` before); a checked one is
+  wrapped in a `JormException`.
+- querybuilder4j updated to 1.4.0.
+
+### Deprecated
+
+- `delete(Delete, boolean)` and `delete(entity, boolean)`: use `delete(...)` or `hardDelete(...)`.
+
 ## [1.5.0] - 2026-12-18
 
 ### Changed (breaking)
@@ -125,6 +163,7 @@ notes of its GitHub Release.
 
 - First release.
 
+[1.6.0]: https://github.com/STR4NG3R/JOrm/releases/tag/1.6.0
 [1.5.0]: https://github.com/STR4NG3R/JOrm/releases/tag/1.5.0
 [1.4.0]: https://github.com/STR4NG3R/JOrm/releases/tag/1.4.0
 [1.3.0]: https://github.com/STR4NG3R/JOrm/releases/tag/1.3.0
