@@ -15,7 +15,7 @@ public class Runner<T> extends CommonRunner {
 
     public Runner(Connection connection) {
         super(connection);
-        withDeleted = true;
+        withDeleted = false; // soft-deleted rows are excluded unless withDeleted(true)
     }
 
     public Runner<T> enableMetrics(String alias) {
@@ -50,6 +50,10 @@ public class Runner<T> extends CommonRunner {
         return this;
     }
 
+    /**
+     * Whether selects include the rows marked by {@code @DeletedAt}. Default {@code false}: they are
+     * excluded from {@code select}, {@code selectOne}, {@code findById} and the paginated selects.
+     */
     public Runner<T> withDeleted(boolean withDeleted) {
         this.withDeleted = withDeleted;
         return this;
@@ -92,6 +96,7 @@ public class Runner<T> extends CommonRunner {
      * Begins a transaction with a specific isolation level.
      */
     public Runner<T> beginTransaction(ISOLATION isolation) throws SQLException {
+        isolationBeforeTx = getConnection().getTransactionIsolation();
         getConnection().setTransactionIsolation(isolation.isolationValue);
         autoCommitBeforeTx = getConnection().getAutoCommit();
         getConnection().setAutoCommit(false);
@@ -118,12 +123,22 @@ public class Runner<T> extends CommonRunner {
         return this;
     }
 
+    /** Isolation level before {@link #beginTransaction(ISOLATION)}, restored when the transaction ends. */
+    private Integer isolationBeforeTx;
+
     private void restoreAutoCommit() throws SQLException {
         // Restore the state captured at beginTransaction; default to true if the
         // transaction was managed manually without going through beginTransaction.
         boolean restore = autoCommitBeforeTx == null ? true : autoCommitBeforeTx;
         getConnection().setAutoCommit(restore);
         autoCommitBeforeTx = null;
+        // Otherwise the connection keeps the transaction's isolation level for everything after it
+        // (with SERIALIZABLE on Oracle it keeps reading an old snapshot).
+        if (isolationBeforeTx != null) {
+            Integer previous = isolationBeforeTx;
+            isolationBeforeTx = null;
+            getConnection().setTransactionIsolation(previous);
+        }
     }
 
     /**
@@ -666,7 +681,13 @@ public class Runner<T> extends CommonRunner {
         String columns = String.join(",", processedEntity.getColumns());
 
         if (processedEntity.getColumnIdValue() != null) {
-            List<T> result = select(new Selector()
+            // The existence check must also see a soft-deleted row with that id: otherwise the
+            // upsert would insert a second row instead of updating it.
+            boolean previous = withDeleted;
+            withDeleted = true;
+            List<T> result;
+            try {
+                result = select(new Selector()
                     .select(
                             processedEntity.getTableName(),
                             columns)
@@ -674,6 +695,9 @@ public class Runner<T> extends CommonRunner {
                             processedEntity.getColumnId() + " = :id",
                             (p) -> p.put("id", processedEntity.getColumnIdValue())),
                     clazz);
+            } finally {
+                withDeleted = previous;
+            }
             if (!result.isEmpty()) {
                 Update u = new Update().from(processedEntity.getTableName())
                         .where(

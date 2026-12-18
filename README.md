@@ -508,13 +508,20 @@ Timestamp deletedAt;
 UPDATE users SET deletedAt = NOW() WHERE id = ?
 ```
 
-Soft-deleted records are **excluded by default** from all queries. To include them:
+Soft-deleted records are **excluded by default** from all queries (`select`, `selectOne`, `findById` and the paginated ones), on `Runner` and on `Jorm`. To include them:
 
 ```java
 List<UserDao> all = new Runner<UserDao>(connection)
         .withDeleted(true)
         .select(selector, UserDao.class);
+
+// with Jorm, on one of its pooled connections
+try (Connection c = jorm.connection()) {
+    List<UserDao> everything = new Runner<UserDao>(c).withDeleted(true).select(UserDao.class);
+}
 ```
+
+`insert` of an entity whose `@Id` belongs to a soft-deleted row updates that row; it does not create a second one.
 
 ---
 

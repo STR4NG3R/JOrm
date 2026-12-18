@@ -3,6 +3,23 @@
 All notable changes to JOrm are documented here. The section of each version is also used as the
 notes of its GitHub Release.
 
+## [1.7.0] - 2026-12-18
+
+### Changed (breaking)
+
+- **Soft-deleted rows are excluded by default**, as the README always said: `Runner` starts with
+  `withDeleted(false)` (it was `true`). `select`, `selectOne`, `findById` and the paginated selects
+  of `Runner` and `Jorm` no longer return rows marked by `@DeletedAt`. Use
+  `new Runner<>(connection).withDeleted(true)` to include them.
+
+### Fixed
+
+- `insert` of an entity whose `@Id` belongs to a soft-deleted row updates that row instead of
+  inserting a second one.
+- `Runner.transaction(isolation, ...)` and `beginTransaction(isolation)` restore the previous
+  isolation level on commit and rollback. Before, the connection kept the transaction's level for
+  everything after it (with `SERIALIZABLE` on Oracle it kept reading an old snapshot).
+
 ## [1.6.0] - 2026-12-18
 
 Less code for the same queries. `Runner` keeps working as before; the changes that are not
@@ -163,6 +180,7 @@ backwards compatible are only in `Jorm` (released in 1.4.0 and 1.5.0).
 
 - First release.
 
+[1.7.0]: https://github.com/STR4NG3R/JOrm/releases/tag/1.7.0
 [1.6.0]: https://github.com/STR4NG3R/JOrm/releases/tag/1.6.0
 [1.5.0]: https://github.com/STR4NG3R/JOrm/releases/tag/1.5.0
 [1.4.0]: https://github.com/STR4NG3R/JOrm/releases/tag/1.4.0

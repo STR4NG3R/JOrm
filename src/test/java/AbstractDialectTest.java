@@ -1251,7 +1251,9 @@ public abstract class AbstractDialectTest {
 
             // builder: soft by default because UserDao has @DeletedAt
             assertEquals(1, jorm.delete(new io.github.str4ng3r.common.Delete().from("users").where("email = :e", "e", "x4-soft@example.com")));
-            UserDao soft = jorm.selectOne(UserDao.class, s -> s.where("email = :e", "e", "x4-soft@example.com")).get();
+            assertFalse("soft-deleted rows are excluded by default",
+                    jorm.selectOne(UserDao.class, s -> s.where("email = :e", "e", "x4-soft@example.com")).isPresent());
+            UserDao soft = withDeleted().selectOne(UserDao.class, s -> s.where("email = :e", "e", "x4-soft@example.com")).get();
             assertNotNull("the row stays, stamped", soft.getDeletedAt());
 
             assertEquals(1, jorm.hardDelete(new io.github.str4ng3r.common.Delete().from("users").where("email = :e", "e", "x4-hard@example.com")));
@@ -1260,11 +1262,12 @@ public abstract class AbstractDialectTest {
             // entity
             UserDao softEntity = jorm.selectOne(UserDao.class, s -> s.where("email = :e", "e", "x4-soft-entity@example.com")).get();
             assertEquals(1, jorm.delete(softEntity));
-            assertNotNull(jorm.findById(UserDao.class, softEntity.getId()).get().getDeletedAt());
+            assertFalse(jorm.findById(UserDao.class, softEntity.getId()).isPresent());
+            assertNotNull(withDeleted().findById(UserDao.class, softEntity.getId()).get().getDeletedAt());
 
             UserDao hardEntity = jorm.selectOne(UserDao.class, s -> s.where("email = :e", "e", "x4-hard-entity@example.com")).get();
             assertEquals(1, jorm.hardDelete(hardEntity));
-            assertFalse(jorm.findById(UserDao.class, hardEntity.getId()).isPresent());
+            assertFalse(withDeleted().findById(UserDao.class, hardEntity.getId()).isPresent());
 
             // inside a transaction too
             jorm.insert(UserDao.class, InsertTest.newUser("Tx", "x4-tx@example.com"));
@@ -1272,6 +1275,50 @@ public abstract class AbstractDialectTest {
                     new io.github.str4ng3r.common.Delete().from("users").where("email = :e", "e", "x4-tx@example.com")));
             assertEquals(1, removed);
         }
+    }
+
+    /** A runner that also sees soft-deleted rows. */
+    private Runner<UserDao> withDeleted() throws SQLException {
+        return new Runner<UserDao>(getConnection()).withDeleted(true);
+    }
+
+    @Test
+    public void x7_transactionRestoresTheIsolationLevel() throws Exception {
+        Connection c = getConnection();
+        int before = c.getTransactionIsolation();
+        new Runner<UserDao>(c).transaction(Runner.ISOLATION.SERIALIZABLE, r -> r.select(UserDao.class));
+        assertEquals(before, c.getTransactionIsolation());
+        try {
+            new Runner<UserDao>(c).transaction(Runner.ISOLATION.SERIALIZABLE, r -> {
+                throw new IllegalStateException("boom");
+            });
+            fail();
+        } catch (SQLException expected) {
+        }
+        assertEquals("restored after a rollback too", before, c.getTransactionIsolation());
+    }
+
+    @Test
+    public void x6_softDeletedRowsAreExcludedByDefault() throws Exception {
+        Runner<UserDao> runner = new Runner<>(getConnection());
+        runner.insert(UserDao.class, InsertTest.newUser("Gone", "x6-gone@example.com"));
+        UserDao gone = runner.selectOne(UserDao.class, s -> s.where("email = :e", "e", "x6-gone@example.com")).get();
+        int visible = runner.select(UserDao.class).size();
+        int all = withDeleted().select(UserDao.class).size();
+
+        runner.delete(gone);
+
+        assertEquals(visible - 1, new Runner<UserDao>(getConnection()).select(UserDao.class).size());
+        assertEquals("withDeleted(true) still sees it", all, withDeleted().select(UserDao.class).size());
+        assertFalse(new Runner<UserDao>(getConnection()).findById(UserDao.class, gone.getId()).isPresent());
+        assertEquals(visible - 1, new Runner<UserDao>(getConnection())
+                .selectPaginated(1, 1000, UserDao.class, s -> s.orderBy("id", Order.ASC)).getData().size());
+
+        // upsert of a soft-deleted entity updates that row instead of inserting a second one
+        UserDao again = new UserDao(gone.getId(), "Renamed", "user", "x6-gone@example.com");
+        new Runner<UserDao>(getConnection()).insert(UserDao.class, again);
+        assertEquals("no new row", all, withDeleted().select(UserDao.class).size());
+        assertEquals("Renamed", withDeleted().findById(UserDao.class, gone.getId()).get().getName());
     }
 
     /** No throws clause: every Jorm method is unchecked. */
