@@ -43,6 +43,11 @@ public abstract class AbstractDialectTest {
     /** SQL dialect used to build the queries for this database. */
     protected abstract Constants.SqlDialect dialect();
 
+    /** Connection settings (url, username, password) of the running database, for tests that open their own pool. */
+    protected java.util.Properties datasource() {
+        throw new UnsupportedOperationException("datasource() is not implemented by " + getClass().getSimpleName());
+    }
+
     /**
      * Connection used by the UUID tests. Defaults to the shared one; PostgreSQL
      * overrides it with a strict connection (no {@code stringtype=unspecified}),
@@ -589,5 +594,496 @@ public abstract class AbstractDialectTest {
             cursor = page.getNextCursor();
         }
         assertEquals(expected, seen);
+    }
+
+    // -------------------------------------------------------------------------
+    // Migrations
+    // -------------------------------------------------------------------------
+
+    /** Compiles a generated migration source file and instantiates it. */
+    private static io.github.str4ng3r.migration.Migration compileMigration(java.nio.file.Path file) throws Exception {
+        javax.tools.JavaCompiler compiler = javax.tools.ToolProvider.getSystemJavaCompiler();
+        java.nio.file.Path out = java.nio.file.Files.createTempDirectory("jorm-mig-classes");
+        String libs = new java.io.File(io.github.str4ng3r.migration.Migration.class
+                .getProtectionDomain().getCodeSource().getLocation().toURI()).getPath();
+        int rc = compiler.run(null, null, null, "-classpath", libs, "-d", out.toString(), file.toString());
+        assertEquals("generated migration must compile", 0, rc);
+        String className = file.getFileName().toString().replace(".java", "");
+        java.net.URLClassLoader loader = new java.net.URLClassLoader(
+                new java.net.URL[]{out.toUri().toURL()}, AbstractDialectTest.class.getClassLoader());
+        return (io.github.str4ng3r.migration.Migration) loader.loadClass(className).getDeclaredConstructor().newInstance();
+    }
+
+    @Test
+    public void w1_generateRunAndRevertMigrations() throws Exception {
+        Connection c = getConnection();
+        java.nio.file.Path dir = java.nio.file.Files.createTempDirectory("jorm-mig");
+        io.github.str4ng3r.migration.MigrationRunner runner = new io.github.str4ng3r.migration.MigrationRunner(c);
+
+        // 1. table missing -> CREATE TABLE
+        java.nio.file.Path f1 = io.github.str4ng3r.migration.MigrationGenerator
+                .generate(c, "CreateMigProducts", dir, null, dao.MigProduct.class);
+        assertNotNull(f1);
+        io.github.str4ng3r.migration.Migration m1 = compileMigration(f1);
+        assertEquals(Arrays.asList(m1.name()), runner.pending(Arrays.asList(m1)));
+        assertEquals(Arrays.asList(m1.name()), runner.run(m1));
+        assertTrue("running twice does nothing", runner.run(m1).isEmpty());
+        assertTrue(io.github.str4ng3r.migration.MigrationGenerator.diff(c, dao.MigProduct.class).isEmpty());
+        assertNull("nothing to generate when schema matches",
+                io.github.str4ng3r.migration.MigrationGenerator.generate(c, "Noop", dir, null, dao.MigProduct.class));
+
+        try (java.sql.Statement st = c.createStatement()) {
+            st.executeUpdate("INSERT INTO mig_products (name) VALUES ('kept')");
+        }
+
+        // 2. entity gained a field -> ADD COLUMN only, rows survive
+        Thread.sleep(5);
+        io.github.str4ng3r.migration.SchemaDiff d2 = io.github.str4ng3r.migration.MigrationGenerator
+                .diff(c, dao.MigProductV2.class);
+        assertEquals(1, d2.getUp().size());
+        assertTrue(d2.getUp().get(0).startsWith("ALTER TABLE mig_products ADD"));
+        java.nio.file.Path f2 = io.github.str4ng3r.migration.MigrationGenerator
+                .generate(c, "AddPrice", dir, null, dao.MigProductV2.class);
+        io.github.str4ng3r.migration.Migration m2 = compileMigration(f2);
+        assertEquals(Arrays.asList(m2.name()), runner.run(m1, m2));
+        assertEquals(Arrays.asList(m1.name(), m2.name()), runner.applied());
+        try (java.sql.Statement st = c.createStatement();
+             java.sql.ResultSet rs = st.executeQuery("SELECT name, price FROM mig_products")) {
+            assertTrue(rs.next());
+            assertEquals("kept", rs.getString(1));
+            assertNull(rs.getObject(2));
+        }
+
+        // 3. revert one by one
+        assertEquals(m2.name(), runner.revert(m1, m2));
+        assertFalse(io.github.str4ng3r.migration.MigrationGenerator.diff(c, dao.MigProductV2.class).isEmpty());
+        assertEquals(m1.name(), runner.revert(m1, m2));
+        assertFalse(io.github.str4ng3r.migration.MigrationGenerator.diff(c, dao.MigProduct.class).isEmpty());
+        assertTrue(runner.applied().isEmpty());
+        assertNull(runner.revert(m1, m2));
+    }
+
+    @Test
+    public void w2_failedMigrationIsNotRecordedAndStopsTheRun() throws Exception {
+        Connection c = getConnection();
+        io.github.str4ng3r.migration.MigrationRunner runner = new io.github.str4ng3r.migration.MigrationRunner(c);
+        final boolean[] secondRan = {false};
+        io.github.str4ng3r.migration.Migration bad = new io.github.str4ng3r.migration.Migration() {
+            public void up(io.github.str4ng3r.migration.MigrationContext ctx) { throw new IllegalStateException("boom"); }
+            public void down(io.github.str4ng3r.migration.MigrationContext ctx) { }
+            public String name() { return "Bad1800000000001"; }
+        };
+        io.github.str4ng3r.migration.Migration after = new io.github.str4ng3r.migration.Migration() {
+            public void up(io.github.str4ng3r.migration.MigrationContext ctx) { secondRan[0] = true; }
+            public void down(io.github.str4ng3r.migration.MigrationContext ctx) { }
+            public String name() { return "After1800000000002"; }
+        };
+        try {
+            runner.run(after, bad); // given out of order on purpose
+            fail("expected SQLException");
+        } catch (SQLException e) {
+            assertTrue(e.getMessage().contains("Bad1800000000001"));
+        }
+        assertFalse(secondRan[0]);
+        assertTrue(runner.applied().isEmpty());
+        assertTrue(c.getAutoCommit());
+    }
+
+    @Test
+    public void w3_createWritesAnEmptyCompilableMigration() throws Exception {
+        java.nio.file.Path dir = java.nio.file.Files.createTempDirectory("jorm-mig");
+        java.nio.file.Path f = io.github.str4ng3r.migration.MigrationGenerator.create("seed data", dir, null);
+        assertTrue(f.getFileName().toString().matches("Seeddata\\d{13}\\.java"));
+        io.github.str4ng3r.migration.Migration m = compileMigration(f);
+        io.github.str4ng3r.migration.MigrationRunner runner = new io.github.str4ng3r.migration.MigrationRunner(getConnection());
+        assertEquals(Arrays.asList(m.name()), runner.run(m));
+        assertEquals(m.name(), runner.revert(m));
+    }
+
+    private List<String> orderSnapshot() throws Exception {
+        List<String> out = new ArrayList<>();
+        for (dao.MigOrder o : new Runner<dao.MigOrder>(getConnection()).select(
+                new Selector().select("mig_orders", "id", "name", "status").orderBy("id", Order.ASC),
+                dao.MigOrder.class))
+            out.add(o.getId() + "|" + o.getName() + "|" + o.getStatus());
+        return out;
+    }
+
+    @Test
+    public void w4_refactorTableCopyingDeletingAndDroppingColumns() throws Exception {
+        Connection c = getConnection();
+        io.github.str4ng3r.migration.MigrationRunner runner = new io.github.str4ng3r.migration.MigrationRunner(c);
+
+        // original table, created from its entity
+        java.nio.file.Path dir = java.nio.file.Files.createTempDirectory("jorm-mig");
+        io.github.str4ng3r.migration.Migration create = compileMigration(
+                io.github.str4ng3r.migration.MigrationGenerator.generate(c, "CreateMigOrders", dir, null, dao.MigOrder.class));
+        runner.run(create);
+
+        Runner<dao.MigOrder> orders = new Runner<>(c);
+        orders.insert(dao.MigOrder.class, new dao.MigOrder("a", "active"));
+        orders.insert(dao.MigOrder.class, new dao.MigOrder("b", "inactive"));
+        orders.insert(dao.MigOrder.class, new dao.MigOrder("c", "active"));
+        orders.insert(dao.MigOrder.class, new dao.MigOrder("d", "inactive"));
+        List<String> before = orderSnapshot();
+        assertEquals(4, before.size());
+        String[] b = before.get(1).split("\\|");
+        String[] d = before.get(3).split("\\|");
+
+        io.github.str4ng3r.migration.Migration refactor = new common.ArchiveInactiveOrders1800000000010();
+        assertEquals(Arrays.asList(refactor.name()), runner.run(create, refactor));
+
+        // active rows stayed, inactive ones moved with their original ids
+        List<String> kept = new ArrayList<>();
+        for (dao.MigOrderSlim o : new Runner<dao.MigOrderSlim>(c).select(
+                new Selector().select("mig_orders", "id", "name").orderBy("id", Order.ASC), dao.MigOrderSlim.class))
+            kept.add(o.getName());
+        assertEquals(Arrays.asList("a", "c"), kept);
+
+        List<String> archived = new ArrayList<>();
+        for (dao.MigOrderArchive o : new Runner<dao.MigOrderArchive>(c).select(
+                new Selector().select("mig_orders_archive", "orderId", "name").orderBy("orderId", Order.ASC),
+                dao.MigOrderArchive.class))
+            archived.add(o.getOrderId() + "|" + o.getName());
+        assertEquals(Arrays.asList(b[0] + "|b", d[0] + "|d"), archived);
+
+        // the column is really gone: the entity that still has it needs it added back
+        io.github.str4ng3r.migration.SchemaDiff stillHasStatus =
+                io.github.str4ng3r.migration.MigrationGenerator.diff(c, dao.MigOrder.class);
+        assertEquals(1, stillHasStatus.getUp().size());
+        assertTrue(stillHasStatus.getUp().get(0).contains("status"));
+        assertTrue(io.github.str4ng3r.migration.MigrationGenerator.diff(c, dao.MigOrderSlim.class).isEmpty());
+
+        // revert restores the same rows, ids included, and removes the archive
+        assertEquals(refactor.name(), runner.revert(create, refactor));
+        assertEquals(before, orderSnapshot());
+        assertTrue(io.github.str4ng3r.migration.MigrationGenerator.diff(c, dao.MigOrder.class).isEmpty());
+        assertTrue(io.github.str4ng3r.migration.MigrationGenerator.diff(c, dao.MigOrderArchive.class)
+                .getUp().get(0).startsWith("CREATE TABLE"));
+
+        assertEquals(create.name(), runner.revert(create, refactor)); // cleanup
+        assertTrue(runner.applied().isEmpty());
+    }
+
+    @Test
+    public void w5_commandLineAndRunOnStartupDriveTheConfiguredPackage() throws Exception {
+        Connection c = getConnection();
+        java.nio.file.Path dir = java.nio.file.Files.createTempDirectory("jorm-cli");
+        java.util.Properties p = new java.util.Properties();
+        p.setProperty("jorm.migrations.package", "testmigrations");
+        p.setProperty("jorm.migrations.directory", dir.toString());
+        p.setProperty("jorm.entities", "dao.MigProduct");
+        io.github.str4ng3r.migration.MigrationConfig off = io.github.str4ng3r.migration.MigrationConfig.from(p);
+        p.setProperty("jorm.migrations.run-on-startup", "true");
+        io.github.str4ng3r.migration.MigrationConfig on = io.github.str4ng3r.migration.MigrationConfig.from(p);
+
+        // run-on-startup=false: the application boot does nothing
+        assertTrue(io.github.str4ng3r.migration.Migrations.runOnStartup(off, c).isEmpty());
+        assertEquals("[ ] CreateMigThings1800000000100\n", cli(off, c, "show").out);
+
+        // ...but the command still runs them
+        assertEquals("Executed CreateMigThings1800000000100\n", cli(off, c, "run").out);
+        assertEquals("[X] CreateMigThings1800000000100\n", cli(off, c, "show").out);
+        assertEquals("No migrations are pending\n", cli(off, c, "run").out);
+
+        // run-on-startup=true: boot applies what is pending, and nothing when up to date
+        assertEquals("Reverted CreateMigThings1800000000100\n", cli(off, c, "revert").out);
+        assertEquals(Arrays.asList("CreateMigThings1800000000100"),
+                io.github.str4ng3r.migration.Migrations.runOnStartup(on, c));
+        assertTrue(io.github.str4ng3r.migration.Migrations.runOnStartup(on, c).isEmpty());
+        assertEquals("Reverted CreateMigThings1800000000100\n", cli(off, c, "revert").out);
+        assertEquals("No migrations to revert\n", cli(off, c, "revert").out);
+
+        // create / generate write into the configured directory
+        Cli created = cli(off, c, "create", "Seed");
+        assertEquals(0, created.code);
+        Cli generated = cli(off, c, "generate", "CreateProducts");
+        assertEquals(0, generated.code);
+        List<String> files = new ArrayList<>();
+        try (java.util.stream.Stream<java.nio.file.Path> s = java.nio.file.Files.list(dir)) {
+            s.forEach(f -> files.add(f.getFileName().toString()));
+        }
+        assertEquals(2, files.size());
+        for (String f : files)
+            if (f.startsWith("CreateProducts"))
+                assertTrue(new String(java.nio.file.Files.readAllBytes(dir.resolve(f)), "UTF-8")
+                        .contains("CREATE TABLE mig_products"));
+
+        // errors: exit code 1
+        assertEquals(1, cli(off, c, "nonsense").code);
+        assertEquals(1, cli(off, c, "create").code);
+        assertTrue(cli(off, c).out.startsWith("Usage"));
+    }
+
+    private static class Cli {
+        int code;
+        String out;
+    }
+
+    private static Cli cli(io.github.str4ng3r.migration.MigrationConfig config, Connection c, String... args) {
+        java.io.ByteArrayOutputStream bytes = new java.io.ByteArrayOutputStream();
+        java.io.PrintStream ps = new java.io.PrintStream(bytes);
+        Cli r = new Cli();
+        r.code = io.github.str4ng3r.migration.MigrationCli.execute(config, c, args, ps);
+        ps.flush();
+        r.out = bytes.toString().replace("\r\n", "\n");
+        return r;
+    }
+
+    @Test
+    public void w6_jormManagesThePoolReplicasAndTransactions() throws Exception {
+        java.util.Properties p = datasource();
+        String url = p.getProperty("jorm.datasource.url");
+        p.setProperty("jorm.datasource.replicas", url + "," + url); // two read nodes (here: the same database)
+        p.setProperty("jorm.datasource.pool.max-size", "2");
+        p.setProperty("jorm.migrations.package", "testmigrations");
+        p.setProperty("jorm.migrations.run-on-startup", "true");
+
+        try (io.github.str4ng3r.connection.Jorm jorm = io.github.str4ng3r.connection.Jorm
+                .fromConfig(io.github.str4ng3r.connection.JormConfig.from(p))) {
+
+            // committed transaction
+            jorm.inTransaction(db -> db.<UserDao>runner()
+                    .insert(UserDao.class, InsertTest.newUser("Pool", "pool-committed@example.com")));
+
+            // rolled back transaction
+            try {
+                jorm.inTransaction(db -> {
+                    db.<UserDao>runner().insert(UserDao.class, InsertTest.newUser("Pool", "pool-rolledback@example.com"));
+                    throw new IllegalStateException("boom");
+                });
+                fail("expected the exception to propagate");
+            } catch (SQLException e) {
+                assertTrue(e.getCause() instanceof IllegalStateException);
+            }
+
+            assertEquals(1, jorm.<List<UserDao>>read(db -> db.<UserDao>runner()
+                    .select(SelectTest.userByEmail(dialect(), "pool-committed@example.com"), UserDao.class)).size());
+            assertEquals(0, jorm.<List<UserDao>>read(db -> db.<UserDao>runner()
+                    .select(SelectTest.userByEmail(dialect(), "pool-rolledback@example.com"), UserDao.class)).size());
+
+            // reads are read-only, the primary is not, and a returned connection is clean
+            assertTrue(jorm.read(db -> db.connection().isReadOnly()));
+            assertFalse(jorm.write(db -> db.connection().isReadOnly()));
+            assertTrue(jorm.write(db -> db.connection().getAutoCommit()));
+
+            // more threads than connections: everyone gets served, nobody sees an error
+            final List<Throwable> errors = new java.util.concurrent.CopyOnWriteArrayList<>();
+            List<Thread> threads = new ArrayList<>();
+            for (int t = 0; t < 6; t++) {
+                final int n = t;
+                Thread thread = new Thread(() -> {
+                    try {
+                        for (int i = 0; i < 5; i++) {
+                            jorm.<List<UserDao>>read(db -> db.<UserDao>runner().select(
+                                    SelectTest.userByEmail(dialect(), "pool-committed@example.com"), UserDao.class));
+                            jorm.inTransaction(db -> db.connection().createStatement().execute("SELECT 1 FROM users WHERE id = 1"));
+                        }
+                    } catch (Throwable e) {
+                        errors.add(e);
+                    }
+                });
+                threads.add(thread);
+                thread.start();
+            }
+            for (Thread thread : threads) thread.join();
+            assertTrue(errors.toString(), errors.isEmpty());
+
+            // migrations through the same pool
+            assertEquals(Arrays.asList("CreateMigThings1800000000100"),
+                    io.github.str4ng3r.migration.Migrations.runOnStartup(jorm));
+            assertEquals("CreateMigThings1800000000100", jorm.write(db ->
+                    new io.github.str4ng3r.migration.MigrationRunner(db.connection())
+                            .revert(io.github.str4ng3r.migration.MigrationLoader.fromPackage("testmigrations"))));
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Transaction example: read, compute in Java, save a summary, remove from the pool
+    // -------------------------------------------------------------------------
+
+    /** The same steps as the README example. Returns the average of the batch. */
+    private static double processBatch(io.github.str4ng3r.connection.Jorm jorm, String batch) throws SQLException {
+        return jorm.transaction(db -> {
+            // 1. read the amounts of the batch
+            List<dao.SaleDao> sales = db.<dao.SaleDao>runner().select(
+                    new Selector().select("sale_amounts", "amount").where("batch = :batch", p -> p.put("batch", batch)),
+                    dao.SaleDao.class);
+            if (sales.isEmpty()) throw new IllegalStateException("Batch " + batch + " has no sales");
+
+            // 2. calculate in Java
+            double sum = 0;
+            for (dao.SaleDao sale : sales) sum += sale.getAmount();
+            double average = sum / sales.size();
+
+            // 3. save the summary
+            db.<dao.SalesSummaryDao>runner().insert(dao.SalesSummaryDao.class,
+                    new dao.SalesSummaryDao(batch, average, sales.size()));
+
+            // 4. take the batch out of the pool
+            int removed = db.<dao.SalesPoolDao>runner().delete(
+                    new io.github.str4ng3r.common.Delete().from("sales_pool")
+                            .where("batch = :batch", p -> p.put("batch", batch)),
+                    true);
+            if (removed != 1) throw new IllegalStateException("Batch " + batch + " was not in the pool");
+
+            return average;
+        });
+    }
+
+    @Test
+    public void w7_transactionWithSeveralStepsCommitsOrRollsBackTogether() throws Exception {
+        Connection c = getConnection();
+        // only what this test creates is dropped afterwards
+        List<String> created = Arrays.asList("sale_amounts", "sales_summary", "sales_pool");
+        for (Class<?> entity : new Class<?>[]{dao.SaleDao.class, dao.SalesSummaryDao.class, dao.SalesPoolDao.class}) {
+            io.github.str4ng3r.migration.SchemaDiff diff = io.github.str4ng3r.migration.MigrationGenerator.diff(c, entity);
+            assertEquals("the test table must not exist yet: " + entity.getSimpleName(), 1, diff.getUp().size());
+            assertTrue(diff.getUp().get(0).startsWith("CREATE TABLE"));
+            try (java.sql.Statement st = c.createStatement()) {
+                st.execute(diff.getUp().get(0));
+            }
+        }
+
+        try (io.github.str4ng3r.connection.Jorm jorm = io.github.str4ng3r.connection.Jorm
+                .fromConfig(io.github.str4ng3r.connection.JormConfig.from(datasource()))) {
+
+            jorm.inTransaction(db -> {
+                for (double amount : new double[]{10, 20, 30})
+                    db.<dao.SaleDao>runner().insert(dao.SaleDao.class, new dao.SaleDao("OK", amount));
+                db.<dao.SaleDao>runner().insert(dao.SaleDao.class, new dao.SaleDao("BROKEN", 50.0));
+                db.<dao.SalesPoolDao>runner().insert(dao.SalesPoolDao.class, new dao.SalesPoolDao("OK"));
+                // "BROKEN" has sales but is not in the pool: the last step of processBatch fails
+            });
+
+            // success: summary saved and batch removed from the pool
+            assertEquals(20.0, processBatch(jorm, "OK"), 0.0001);
+            List<dao.SalesSummaryDao> ok = jorm.read(db -> db.<dao.SalesSummaryDao>runner().select(
+                    new Selector().select("sales_summary", "batch", "average", "salesCount")
+                            .where("batch = :b", p -> p.put("b", "OK")), dao.SalesSummaryDao.class));
+            assertEquals(1, ok.size());
+            assertEquals(20.0, ok.get(0).getAverage(), 0.0001);
+            assertEquals(Integer.valueOf(3), ok.get(0).getSalesCount());
+            assertEquals(0, jorm.read(db -> db.<dao.SalesPoolDao>runner().select(
+                    new Selector().select("sales_pool", "batch"), dao.SalesPoolDao.class)).size());
+
+            // failure at the last step: the summary inserted before it is rolled back too
+            try {
+                processBatch(jorm, "BROKEN");
+                fail("expected the transaction to fail");
+            } catch (SQLException e) {
+                assertTrue(e.getCause() instanceof IllegalStateException);
+                assertTrue(e.getMessage().contains("was not in the pool"));
+            }
+            assertEquals(0, jorm.read(db -> db.<dao.SalesSummaryDao>runner().select(
+                    new Selector().select("sales_summary", "batch", "average", "salesCount")
+                            .where("batch = :b", p -> p.put("b", "BROKEN")), dao.SalesSummaryDao.class)).size());
+        } finally {
+            for (String table : created)
+                try (java.sql.Statement st = c.createStatement()) {
+                    st.execute("DROP TABLE " + table);
+                }
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Query cache through Jorm
+    // -------------------------------------------------------------------------
+
+    private static String cachedName(io.github.str4ng3r.connection.Jorm jorm, String email, Selector selector)
+            throws SQLException {
+        List<UserDao> rows = jorm.cachedSelect(selector, UserDao.class);
+        return rows.isEmpty() ? null : rows.get(0).getName();
+    }
+
+    private void rawUpdate(String sql) throws SQLException {
+        try (java.sql.Statement st = getConnection().createStatement()) {
+            st.executeUpdate(sql);
+        }
+    }
+
+    @Test
+    public void w8_cachedSelectIsInvalidatedByCommittedWritesOnly() throws Exception {
+        final String email = "cache-test@example.com";
+        try (io.github.str4ng3r.connection.Jorm jorm = io.github.str4ng3r.connection.Jorm
+                .fromConfig(io.github.str4ng3r.connection.JormConfig.from(datasource()))) {
+
+            jorm.write(db -> db.<UserDao>runner().insert(UserDao.class, InsertTest.newUser("Original", email)));
+            assertEquals("Original", cachedName(jorm, email, SelectTest.userByEmail(dialect(), email)));
+
+            // changed behind JOrm's back: the cache keeps serving the old row
+            rawUpdate("UPDATE users SET name = 'Raw' WHERE email = '" + email + "'");
+            assertEquals("Original", cachedName(jorm, email, SelectTest.userByEmail(dialect(), email)));
+
+            // a write through Jorm drops the cached queries of "users"
+            jorm.write(db -> db.<UserDao>runner().update(new io.github.str4ng3r.common.Update().from("users")
+                    .setColumnsValuesToUpdate(v -> v.put("role", "changed"))
+                    .where("email = :e", p -> p.put("e", email))));
+            assertEquals("Raw", cachedName(jorm, email, SelectTest.userByEmail(dialect(), email)));
+
+            // a rolled back transaction invalidates nothing
+            rawUpdate("UPDATE users SET name = 'Raw2' WHERE email = '" + email + "'");
+            try {
+                jorm.inTransaction(db -> {
+                    db.<UserDao>runner().update(new io.github.str4ng3r.common.Update().from("users")
+                            .setColumnsValuesToUpdate(v -> v.put("role", "never"))
+                            .where("email = :e", p -> p.put("e", email)));
+                    throw new IllegalStateException("boom");
+                });
+                fail();
+            } catch (SQLException expected) {
+            }
+            assertEquals("Raw", cachedName(jorm, email, SelectTest.userByEmail(dialect(), email)));
+
+            // a committed transaction does
+            jorm.inTransaction(db -> db.<UserDao>runner().update(new io.github.str4ng3r.common.Update().from("users")
+                    .setColumnsValuesToUpdate(v -> v.put("role", "committed"))
+                    .where("email = :e", p -> p.put("e", email))));
+            assertEquals("Raw2", cachedName(jorm, email, SelectTest.userByEmail(dialect(), email)));
+
+            // changes made another way are invalidated by hand
+            rawUpdate("UPDATE users SET name = 'Raw3' WHERE email = '" + email + "'");
+            assertEquals("Raw2", cachedName(jorm, email, SelectTest.userByEmail(dialect(), email)));
+            jorm.invalidateCache("users");
+            assertEquals("Raw3", cachedName(jorm, email, SelectTest.userByEmail(dialect(), email)));
+
+            // other parameters are other entries
+            assertNull(cachedName(jorm, "nobody@example.com", SelectTest.userByEmail(dialect(), "nobody@example.com")));
+            assertEquals("Raw3", cachedName(jorm, email, SelectTest.userByEmail(dialect(), email)));
+        }
+    }
+
+    @Test
+    public void w9_aCustomProviderRegisteredInTheCallbackIsUsed() throws Exception {
+        final String email = "cache-custom@example.com";
+        final java.util.Map<String, Object> store = new java.util.concurrent.ConcurrentHashMap<>();
+        final List<String> invalidated = new java.util.concurrent.CopyOnWriteArrayList<>();
+        final List<Object> tables = new java.util.concurrent.CopyOnWriteArrayList<>();
+
+        try (io.github.str4ng3r.connection.Jorm jorm = io.github.str4ng3r.connection.Jorm
+                .fromConfig(io.github.str4ng3r.connection.JormConfig.from(datasource()))) {
+            jorm.setCache(cache -> cache
+                    .get(store::get)
+                    .put((key, value, ttlMs, readTables) -> {
+                        store.put(key, value);
+                        tables.addAll(readTables);
+                    })
+                    .invalidate(table -> {
+                        invalidated.add(table);
+                        store.clear();
+                    }));
+
+            jorm.write(db -> db.<UserDao>runner().insert(UserDao.class, InsertTest.newUser("Custom", email)));
+            assertEquals("Custom", cachedName(jorm, email, SelectTest.userByEmail(dialect(), email)));
+            assertEquals(1, store.size());
+            assertEquals(Arrays.asList("users"), tables);
+            invalidated.clear(); // the insert above already invalidated "users" once
+
+            jorm.write(db -> db.<UserDao>runner().update(new io.github.str4ng3r.common.Update().from("users")
+                    .setColumnsValuesToUpdate(v -> v.put("role", "x"))
+                    .where("email = :e", p -> p.put("e", email))));
+            assertEquals("the write told the provider which table changed", Arrays.asList("users"), invalidated);
+            assertTrue(store.isEmpty());
+        }
     }
 }

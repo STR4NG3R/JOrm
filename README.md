@@ -11,7 +11,7 @@ Designed for environments where heavy ORMs are not ideal:
 - ⚡ Lightweight APIs
 - 🎯 Applications that require direct SQL control
 
-> **Less than 80KB. Single lightweight dependency, built on JDBC.**
+> **Less than 150KB. Single lightweight dependency, built on JDBC.**
 
 ---
 
@@ -19,7 +19,7 @@ Designed for environments where heavy ORMs are not ideal:
 
 | Feature | Description |
 |---|---|
-| 🪶 Lightweight | Less than 80KB jar |
+| 🪶 Lightweight | Less than 150KB jar |
 | 🔗 Single dependency | Only the zero-dependency query builder, on top of JDBC |
 | 🔨 Query Builder | Fluent API for SELECT, INSERT, UPDATE, DELETE |
 | 🗺️ Auto mapping | Automatic entity mapping via annotations |
@@ -32,7 +32,37 @@ Designed for environments where heavy ORMs are not ideal:
 | 🔗 Joins | INNER, LEFT, RIGHT and CROSS joins in the query builder |
 | 📥 WHERE IN | Bind a collection and it expands to one `?` per element |
 | 🔁 Transactions | Callback-style or manual commit/rollback with isolation levels |
+| 🧬 Migrations | Versioned schema changes: `create` / `generate` / `run` / `revert` |
 | 📊 Metrics | Per-query performance tracking with slow query detection |
+
+---
+
+## Table of Contents
+
+- [Features](#features)
+- [Installation](#installation)
+- [Entity](#entity)
+- [SELECT](#select)
+- [Pagination](#pagination)
+- [Cursor Pagination](#cursor-pagination)
+- [Insert / Update (Upsert)](#insert--update-upsert)
+- [Batch Insert](#batch-insert)
+- [UPDATE](#update)
+- [DELETE](#delete)
+- [Soft Delete](#soft-delete)
+- [Dynamic Query Builder](#dynamic-query-builder)
+- [WHERE IN](#where-in)
+- [Transactions](#transactions)
+- [Migrations](#migrations)
+- [Concurrency & Connection Management](#concurrency--connection-management)
+- [Relationships (OneToMany / ManyToOne)](#relationships-onetomany--manytoone)
+- [Metrics](#metrics)
+- [Debug Logging](#debug-logging)
+- [Caching](#caching)
+- [Why JOrm?](#why-jorm)
+- [Testing](#testing)
+- [Why JOrm Exists](#why-jorm-exists)
+- [License](#license)
 
 ---
 
@@ -583,11 +613,271 @@ try {
 }
 ```
 
+### Example: several steps, one transaction
+
+A batch of sales is waiting in `sales_pool`. In one transaction the code reads the amounts, calculates the average in Java, saves it in `sales_summary` and takes the batch out of the pool. This one uses [`Jorm`](#let-jorm-manage-the-connections-pool-and-read-replicas), which commits when the lambda returns and rolls back when it throws; with your own connection, use `Runner.transaction` the same way.
+
+```java
+public double processBatch(Jorm jorm, String batch) throws SQLException {
+    return jorm.transaction(db -> {
+
+        // 1. read the amounts of the batch
+        List<SaleDao> sales = db.<SaleDao>runner().select(
+                new Selector()
+                        .select("sale_amounts", "amount")
+                        .where("batch = :batch", p -> p.put("batch", batch)),
+                SaleDao.class);
+        if (sales.isEmpty())
+            throw new IllegalStateException("Batch " + batch + " has no sales");
+
+        // 2. calculate in Java
+        double sum = 0;
+        for (SaleDao sale : sales) sum += sale.getAmount();
+        double average = sum / sales.size();
+
+        // 3. save the summary
+        db.<SalesSummaryDao>runner().insert(SalesSummaryDao.class,
+                new SalesSummaryDao(batch, average, sales.size()));
+
+        // 4. take the batch out of the pool
+        int removed = db.<SalesPoolDao>runner().delete(
+                new Delete().from("sales_pool").where("batch = :batch", p -> p.put("batch", batch)),
+                true); // hard delete
+        if (removed != 1)
+            throw new IllegalStateException("Batch " + batch + " was not in the pool");
+
+        return average;
+    });
+}
+```
+
+**If any step fails, the whole transaction is rolled back, as `ROLLBACK` does in SQL.** Here, a batch with sales that is not in the pool fails at step 4: the summary inserted in step 3 is undone as well, and the caller gets an `SQLException` whose cause is the `IllegalStateException`. Nothing is left half done: either the summary is saved *and* the batch leaves the pool, or neither happens.
+
+---
+
+## Migrations
+
+A migration is a class with `up()` and `down()`, its name ends with a
+millisecond timestamp (that is the execution order), and applied migrations are recorded in a
+`migrations` table that JOrm creates on first use. PostgreSQL, MySQL and Oracle are detected from the connection.
+
+### Create an empty migration
+
+From the terminal, in the root of your Maven project (needs `jorm.migrations.package` in [`jorm.properties`](#configuration-file-and-command-line)):
+
+```bash
+mvn -q compile exec:java \
+  -Dexec.mainClass=io.github.str4ng3r.migration.MigrationCli \
+  -Dexec.args="create SeedRoles"
+```
+
+`scripts/jorm-migrate.sh` in this repository wraps that command, so you can copy it into your project and run `./jorm-migrate.sh create SeedRoles` (it also takes `generate`, `run`, `revert` and `show`; set `JORM_CONFIG=/path/to/file.properties` to use another config file). Either way it writes `SeedRoles1734486834000.java` in the configured directory.
+
+From code:
+
+```java
+MigrationGenerator.create("SeedRoles", Paths.get("src/main/java/app/migrations"), "app.migrations");
+// writes SeedRoles1734486834000.java
+```
+
+```java
+public class SeedRoles1734486834000 implements Migration {
+    @Override
+    public void up(MigrationContext ctx) throws Exception {
+        ctx.execute("INSERT INTO roles (name) VALUES (?)", "admin");
+    }
+
+    @Override
+    public void down(MigrationContext ctx) throws Exception {
+        ctx.execute("DELETE FROM roles WHERE name = ?", "admin");
+    }
+}
+```
+
+### Generate from your entities
+
+`generate` compares the `@Entity` classes with the live database and writes a migration with the difference:
+
+```java
+Path file = MigrationGenerator.generate(connection, "CreateUsers",
+        Paths.get("src/main/java/app/migrations"), "app.migrations",
+        UserDao.class, OrderDao.class);
+// null when the database already matches the entities
+```
+
+`MigrationGenerator.diff(connection, entities...)` returns the same SQL (`getUp()` / `getDown()`) without writing a file.
+
+What it does and does not do:
+
+- Missing tables become `CREATE TABLE`; missing columns become `ALTER TABLE ... ADD`.
+- It never drops or alters anything. Removed fields, renames and type changes need a hand-written migration (`create`).
+- Review the generated file before running it. The Java-to-SQL type mapping uses defaults (`String` becomes `VARCHAR(255)`, `BigDecimal` becomes `(38,10)`); edit the SQL if you need something else.
+- `@Id` of type `Integer`/`Long`/`Short` becomes an auto-generated primary key (`SERIAL`, `AUTO_INCREMENT`, `GENERATED BY DEFAULT AS IDENTITY`). Other id types are a plain `NOT NULL PRIMARY KEY`.
+- `@CreatedAt` / `@UpdatedAt` columns get `DEFAULT CURRENT_TIMESTAMP`. Other columns are nullable.
+- Indexes, foreign keys and unique constraints are not generated; add them in a hand-written migration.
+
+### Run and revert
+
+```java
+MigrationRunner migrations = new MigrationRunner(connection);
+
+migrations.run(new CreateUsers1734486834000(), new SeedRoles1734486900000()); // pending ones, in order
+migrations.pending(list);   // names not applied yet
+migrations.applied();       // names applied, oldest first
+migrations.revert(list);    // reverts the most recent one, returns its name (null if none)
+```
+
+- Running twice is safe: applied migrations are skipped.
+- Each migration runs in its own transaction together with its row in `migrations`. If it fails, it is rolled back, an `SQLException` naming it is thrown and the following ones do not run.
+- PostgreSQL rolls DDL back. MySQL and Oracle commit DDL implicitly, so a failing migration can leave partial changes there; keep one logical change per migration.
+- Migrations are not coordinated between processes. Run them from one place at startup, not from every Lambda or replica at once.
+- Use a connection you own, as with `Runner.transaction`. Do not run it inside a Spring `@Transactional` method.
+
+### Example: refactoring a table
+
+A migration can use the same query builders as the rest of your code. This one moves the inactive orders out of `orders` into `orders_archive`, deletes them from the original table, and only then drops the `status` column that nothing needs anymore.
+
+The archive entity keeps the original id in its own column, because `Runner.insert` generates a new `@Id`:
+
+```java
+@Entity(name = "orders_archive")
+public class OrderArchiveDao {
+    @Id      Integer id;
+    @Column  Integer orderId;   // id the row had in "orders"
+    @Column  String name;
+    // constructors and getters omitted
+}
+```
+
+`OrderDao` maps `orders` (`id`, `name`, `status`) and `OrderSummaryDao` maps the same table without `status`:
+
+```java
+public class ArchiveInactiveOrders1800000000010 implements Migration {
+
+    @Override
+    public void up(MigrationContext ctx) throws Exception {
+        Connection c = ctx.getConnection();
+
+        // 1. destination table, generated from its entity
+        for (String sql : MigrationGenerator.diff(c, OrderArchiveDao.class).getUp())
+            ctx.execute(sql);
+
+        // 2. copy the inactive orders
+        List<OrderSummaryDao> inactive = new Runner<OrderSummaryDao>(c).select(
+                new Selector()
+                        .select("orders", "id", "name")
+                        .where("status = :status", p -> p.put("status", "inactive"))
+                        .orderBy("id", Order.ASC),
+                OrderSummaryDao.class);
+        Runner<OrderArchiveDao> archive = new Runner<>(c);
+        for (OrderSummaryDao row : inactive)
+            archive.insert(OrderArchiveDao.class, new OrderArchiveDao(row.getId(), row.getName()));
+
+        // 3. delete them from the original, checking that nothing else was touched
+        int deleted = new Runner<OrderSummaryDao>(c).delete(
+                new Delete().from("orders").where("status = :status", p -> p.put("status", "inactive")),
+                true); // hard delete
+        if (deleted != inactive.size())
+            throw new IllegalStateException("Copied " + inactive.size() + " rows but deleted " + deleted);
+
+        // 4. nothing needs the column anymore
+        ctx.execute("ALTER TABLE orders DROP COLUMN status");
+    }
+
+    @Override
+    public void down(MigrationContext ctx) throws Exception {
+        Connection c = ctx.getConnection();
+
+        ctx.execute("ALTER TABLE orders ADD status VARCHAR(255)");
+        // the rows that stayed in the table were the active ones
+        SqlParameter markActive = new Update().from("orders")
+                .setColumnsValuesToUpdate(v -> v.put("status", "active"))
+                .where("status IS NULL", p -> { })
+                .getSqlAndParameters();
+        ctx.execute(markActive.getSql(), markActive.getListParameters().toArray());
+
+        // move the archived rows back, keeping their original ids
+        List<OrderArchiveDao> archived = new Runner<OrderArchiveDao>(c).select(
+                new Selector().select("orders_archive", "orderId", "name").orderBy("orderId", Order.ASC),
+                OrderArchiveDao.class);
+        for (OrderArchiveDao row : archived) {
+            String sql = new Insert("OrderDao").setTable("orders")
+                    .setColumns("id", "name", "status")
+                    .setValues(row.getOrderId(), row.getName(), "inactive")
+                    .getSql();
+            ctx.execute(sql, row.getOrderId(), row.getName(), "inactive");
+        }
+
+        ctx.execute("DROP TABLE orders_archive");
+    }
+}
+```
+
+Things this example shows:
+
+- `ctx.getConnection()` gives the migration's own transaction, so every `Runner` call inside it commits or rolls back together with the migration.
+- The row count is checked before dropping anything. If it does not match, the exception rolls everything back (on MySQL and Oracle the DDL steps cannot be rolled back, which is why the check comes first).
+- `down` uses the `Insert` builder through `ctx.execute` to keep the original ids, which `Runner.insert` would not do.
+- Order matters: copy, then delete, then drop the column. Doing it in the reverse order loses the data.
+
+### Configuration file and command line
+
+A `jorm.properties` file on the classpath says where the migrations are and whether they run when the application starts:
+
+```properties
+# package scanned for Migration classes (required)
+jorm.migrations.package=app.migrations
+# where create / generate write the .java files (default: src/main/java/<package>)
+jorm.migrations.directory=src/main/java/app/migrations
+# run the pending migrations when the application starts (default: false)
+jorm.migrations.run-on-startup=false
+# entities compared with the database by "generate"
+jorm.entities=app.UserDao,app.OrderDao
+# only needed by the command line
+jorm.datasource.url=jdbc:postgresql://localhost:5432/mydb
+jorm.datasource.username=user
+jorm.datasource.password=${DB_PASS}
+```
+
+- Values can use `${NAME}`, read from environment variables or system properties, so passwords stay out of the file.
+- Use another file with `-Djorm.config=/path/to/file.properties`.
+
+**On startup.** Call it once when your application boots (a `main`, a Spring `@PostConstruct`, the Lambda static initializer). It runs the pending migrations only if `run-on-startup=true`, and does nothing otherwise:
+
+```java
+List<String> executed = Migrations.runOnStartup(connection);
+```
+
+**With a command.** Leave `run-on-startup=false` and run the migrations when you decide:
+
+```bash
+java -cp "app.jar:drivers/*" io.github.str4ng3r.migration.MigrationCli run
+```
+
+| Command | What it does |
+|---|---|
+| `run` | Applies the pending migrations |
+| `revert` | Reverts the most recent migration |
+| `show` | Lists migrations: `[X]` applied, `[ ]` pending |
+| `create NAME` | Writes an empty migration |
+| `generate NAME` | Writes a migration with the difference between `jorm.entities` and the database |
+
+The exit code is 0 on success and 1 on error, so it works in CI and deploy scripts. The JDBC driver must be on the classpath.
+
+You can also load the migrations yourself: `MigrationLoader.fromPackage("app.migrations")` returns the list that `MigrationRunner.run`, `revert` and `pending` take.
+
+Things to know:
+
+- Migrations are compiled classes, not files read at run time. After `create` or `generate`, compile the project before `run`.
+- The scan covers the configured package only (not its subpackages), in a directory or inside a jar. Each class needs a no-arg constructor. Classes that do not implement `Migration` are ignored.
+- A package that is not on the classpath fails with an error instead of silently running nothing.
+- `run-on-startup` in several replicas or Lambdas at once is not coordinated. Prefer the command from your deploy pipeline in that case.
+
 ---
 
 ## Concurrency & Connection Management
 
-JOrm operates directly on a raw JDBC `Connection` — it never opens or closes it, it only uses it. This keeps the library tiny and predictable, but it means **connection lifecycle and concurrency are your responsibility**.
+By default JOrm operates directly on a raw JDBC `Connection` — it never opens or closes it, it only uses it. This keeps the library tiny and predictable, but it means **connection lifecycle and concurrency are your responsibility**. If you would rather not manage them, [let JOrm do it](#let-jorm-manage-the-connections-pool-and-read-replicas) with the built-in pool, configured from `jorm.properties`.
 
 ### The threading model in one rule
 
@@ -604,6 +894,86 @@ What is **not** safe to share:
 - A `java.sql.Connection` — JDBC connections are single-threaded by contract, and transactions mutate `autoCommit` on the connection
 
 So in any concurrent application you should pull a fresh connection from a **connection pool** for each unit of work, wrap it in a `Runner`, and release it when done. Creating a `Runner` is cheap — it's just a thin wrapper.
+
+### Let JOrm manage the connections (pool and read replicas)
+
+Put the connection in `jorm.properties` (the same file the [migrations](#configuration-file-and-command-line) use) and JOrm opens, pools and closes the connections for you. No new dependency: the pool is part of the jar.
+
+```properties
+jorm.datasource.url=jdbc:mysql://primary.db:3306/app
+jorm.datasource.username=app
+jorm.datasource.password=${DB_PASS}
+
+# optional
+jorm.datasource.pool.max-size=10          # connections per node (default 10)
+jorm.datasource.pool.timeout-ms=30000     # wait for a free connection (default 30000)
+jorm.datasource.driver=com.mysql.cj.jdbc.Driver   # only if your driver is not auto-registered
+```
+
+Create one `Jorm` when the application starts, share it between threads, and close it when the application stops:
+
+```java
+Jorm jorm = Jorm.fromProperties();      // reads jorm.properties
+
+List<UserDao> users = jorm.read(db ->
+        db.<UserDao>runner().select(selector, UserDao.class));
+
+jorm.write(db ->
+        db.<UserDao>runner().insert(UserDao.class, user));
+
+jorm.inTransaction(db -> {              // commit when it returns, rollback when it throws
+    db.<UserDao>runner().insert(UserDao.class, user);
+    db.<OrderDao>runner().insert(OrderDao.class, order);
+});
+
+jorm.close();                           // on shutdown
+```
+
+| Method | Node | Notes |
+|---|---|---|
+| `read(db -> ...)` | replica (round robin) | read-only connection; returns the result of the lambda |
+| `write(db -> ...)` | primary | each statement auto-commits; returns the result |
+| `transaction(db -> ...)` | primary | returns the result; also `transaction(ISOLATION.SERIALIZABLE, db -> ...)` |
+| `inTransaction(db -> ...)` | primary | same, with no result; also with an isolation level |
+| `connection()` / `readConnection()` | primary / replica | a pooled connection you close yourself, e.g. for a `MigrationRunner` |
+
+`db.runner()` gives you a `Runner` on the leased connection (one per entity type); `db.connection()` gives you the `Connection`. Do not keep either after the lambda returns: the connection goes back to the pool. If the lambda throws something that is not an `SQLException`, it is wrapped in one (as in `Runner.transaction`).
+
+**Read replicas (cluster).** Databases such as MySQL (or Aurora/RDS) have one node that accepts writes and several read-only nodes. List the read nodes and `read(...)` spreads over them; writes and transactions always go to the primary:
+
+```properties
+jorm.datasource.url=jdbc:mysql://primary.db:3306/app
+jorm.datasource.replicas=jdbc:mysql://replica1.db:3306/app,jdbc:mysql://replica2.db:3306/app
+
+# optional
+jorm.datasource.replicas-username=readonly          # default: the primary's username
+jorm.datasource.replicas-password=${DB_READ_PASS}   # default: the primary's password
+jorm.datasource.replica-retry-ms=10000              # how long a replica that failed is skipped (default 10000)
+jorm.datasource.fallback-to-primary=true            # read from the primary when no replica works (default true)
+```
+
+- Each node has its own pool of `pool.max-size` connections.
+- Replicas are used in turn. One that fails to connect is skipped for `replica-retry-ms` and then tried again. A replica that is only busy (pool full) is not marked as failed.
+- When no replica is available the read goes to the primary. With `fallback-to-primary=false` it fails instead, and the replicas are tried even inside the retry window.
+- Replicas can lag behind the primary. A read that must see a write you just made belongs in `write(...)`, not in `read(...)`.
+- Reads on a replica use `Connection.setReadOnly(true)`, so a write attempted there fails on engines that enforce it (PostgreSQL, MySQL).
+- With no `replicas` configured, `read(...)` uses the primary and the connection stays writable.
+- A replica list is static. Cluster endpoints that already balance by DNS (Aurora reader endpoint, RDS Proxy) can go in `jorm.datasource.replicas` as a single URL. Promoting a new primary after a failover is not handled: point `url` at an endpoint that follows the primary.
+
+**What the pool does.** A connection comes back to the pool when the lambda ends, and an unfinished transaction is rolled back and auto-commit and read-only are restored, so the next user gets a clean one. Idle connections that rested for a few seconds are validated before reuse and replaced if dead. It does not have max lifetime, connection leak detection or metrics: for that, keep using HikariCP and pass its connections to `Runner`, as below.
+
+**Migrations.** `Migrations.runOnStartup(jorm)` takes a connection from the primary and applies the pending migrations if `jorm.migrations.run-on-startup=true`.
+
+**Lambda.** Set `jorm.datasource.pool.max-size=1` and build the `Jorm` in a static field so warm invocations reuse it.
+
+**Spring.** Expose it as a bean that closes with the context. Do not use it inside `@Transactional` methods: `Jorm` manages its own transactions on its own connections.
+
+```java
+@Bean(destroyMethod = "close")
+public Jorm jorm() throws IOException {
+    return Jorm.fromProperties();
+}
+```
 
 ### Plain JDBC
 
@@ -974,34 +1344,90 @@ List<UserDao> users = new Runner<UserDao>(connection)
 
 ## Caching
 
-JOrm does not include a built-in cache layer. This is intentional — caching strategy depends heavily on your infrastructure, consistency requirements, and data access patterns. A generic cache baked into an ORM tends to create more problems than it solves.
-
-For applications that need query result caching, the recommended approach is to handle it at the service layer using a dedicated cache like **Redis**:
+`Jorm` can keep the result of a query in a cache, so the same query with the same parameters does not reach the database again. It is opt-in per query: only `cachedSelect` uses it.
 
 ```java
-public List<UserDao> getUsers(String role) {
-    String cacheKey = "users:role:" + role;
+Selector selector = new Selector()
+        .select("users", "id", "name", "email")
+        .where("role = :role", p -> p.put("role", role));
 
-    // try cache first
-    List<UserDao> cached = redis.get(cacheKey, List.class);
-    if (cached != null) return cached;
-
-    // miss — query the database
-    List<UserDao> users = new Runner<UserDao>(connection)
-            .select(selector, UserDao.class);
-
-    redis.set(cacheKey, users, Duration.ofMinutes(5));
-    return users;
-}
+List<UserDao> users = jorm.cachedSelect(selector, UserDao.class);                       // default TTL
+List<UserDao> fresh = jorm.cachedSelect(selector, UserDao.class, Duration.ofSeconds(5)); // TTL for this query
 ```
 
-This approach gives you full control over:
-- **TTL** per query type
-- **Cache invalidation** on write operations
-- **Consistency model** (cache-aside, write-through, etc.)
-- **Serialization format** (JSON, MessagePack, etc.)
+The first call runs the query (on a [replica](#let-jorm-manage-the-connections-pool-and-read-replicas) when there are any) and stores the rows. The next ones come from the cache until the TTL passes or a write invalidates them.
 
-JOrm's [Metrics](#metrics) can help you identify which queries are worth caching — start with the ones showing high average duration or frequent slow query flags.
+**The key includes the parameters.** It is built from the query itself: tables, entity type, generated SQL and bound values.
+
+```
+users|app.UserDao|SELECT id, name, email FROM users WHERE role = ?|[admin]
+```
+
+`role = 'user'`, another `IN (...)` list (or the same one in another order) or another entity type is another entry.
+
+### Invalidation
+
+Writes made through `Jorm` drop the cached queries of the tables they touched, right after they commit:
+
+```java
+jorm.write(db -> db.<UserDao>runner().update(update));   // drops every cached query that read "users"
+
+jorm.inTransaction(db -> {
+    db.<UserDao>runner().insert(UserDao.class, user);
+    db.<OrderDao>runner().insert(OrderDao.class, order);
+});                                                       // after the commit: drops "users" and "orders"
+```
+
+- A transaction that rolls back invalidates nothing. A query with a join is dropped when any of its tables is written.
+- Insert, update, delete and batch insert made with `db.runner()` are tracked. Raw SQL on `db.connection()`, another application or a migration are not: call `jorm.invalidateCache("users")` for those (or `jorm.clearCache()`).
+- With read replicas, a replica that lags can put an old row back in the cache just after an invalidation. Use a short TTL for those queries, or read them with `write(...)`.
+
+### Choosing where it lives: `setCache`
+
+With no setup, the first `cachedSelect` creates an internal in-memory cache (60 s TTL, 1000 entries, least recently used evicted first). To change it, pass a callback to `setCache`:
+
+```java
+jorm.setCache(cache -> cache.ttl(Duration.ofMinutes(5)).maxEntries(10_000));   // internal cache, tuned
+```
+
+To use Redis or Caffeine, register the provider in the same callback. Both libraries are optional: JOrm does not bring them, add the one you use to your project.
+
+```java
+// Caffeine: com.github.ben-manes.caffeine:caffeine (2.9.x for Java 8, 3.x for Java 11+)
+jorm.setCache(cache -> cache.provider(CaffeineCacheProvider.create(Duration.ofMinutes(5), 10_000)));
+
+// Redis: redis.clients:jedis (4.x). Shared between application instances.
+JedisPool pool = new JedisPool("localhost", 6379);
+jorm.setCache(cache -> cache.provider(new RedisCacheProvider(pool)));
+```
+
+- **Caffeine** expires entries with the policy of the cache you build; `CaffeineCacheProvider(Cache)` takes one you configured yourself.
+- **Redis** stores each entry with a TTL and keeps one Redis set per table, which is how a write drops exactly the affected queries. Keys start with `jorm:` (change it in the constructor). Rows are written with Java serialization, so the **entities must implement `Serializable`**; for JSON or another format pass your own `Serializer`.
+
+**Any other cache.** Register three functions instead of a provider:
+
+```java
+Map<String, Object> store = new ConcurrentHashMap<>();
+
+jorm.setCache(cache -> cache
+        .get(key -> store.get(key))                                   // null when absent
+        .put((key, rows, ttlMs, tables) -> store.put(key, rows))      // tables: what the query read
+        .invalidate(table -> store.clear())                           // drop what read this table
+        .onError(e -> log.warn("cache failed", e)));                  // optional
+```
+
+`get`, `put` and `invalidate` are required (`clear` is optional and only used by `clearCache()`), and you cannot mix them with `provider(...)`. Implementing the `CacheProvider` interface is the same thing in one class.
+
+### Things to know
+
+- **A cache that fails never fails the query.** If Redis is down, the error goes to `onError` (it prints to `System.err` by default) and the query runs on the database.
+- The list a hit returns is shared and read-only; treat the entities in it as read-only too.
+- The key uses the text of each parameter (`toString`). Numbers, strings, dates and UUIDs are fine; for your own objects, make sure `toString` includes everything that matters.
+- Options that are not part of the SQL, such as `Runner.withDeleted(...)`, are not in the key. `cachedSelect` always uses the default.
+- Only `select` queries are cached, not paginated ones (`selectPaginated`, `selectCursor`).
+- The in-memory cache is per application instance. With several instances, a write on one does not invalidate the others: use Redis or a short TTL.
+
+JOrm's [Metrics](#metrics) can help you identify which queries are worth caching: start with the ones showing high average duration or frequent slow query flags.
 
 ---
 
@@ -1015,7 +1441,7 @@ JOrm does not try to abstract SQL away. It gives you:
 - **Built-in metrics** without any extra dependency
 - A **near-zero startup cost** — no reflection scanning, no proxy generation, no context initialization
 
-Because of its **< 80KB footprint** and **single lightweight dependency**, JOrm is especially well-suited for:
+Because of its **< 150KB footprint** and **single lightweight dependency**, JOrm is especially well-suited for:
 
 - AWS Lambda and other FaaS platforms where cold start time matters
 - Microservices that need a small, auditable dependency tree

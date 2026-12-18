@@ -43,6 +43,15 @@ public class MysqlTest extends AbstractDialectTest {
         return connection;
     }
 
+    @Override
+    protected java.util.Properties datasource() {
+        java.util.Properties p = new java.util.Properties();
+        p.setProperty("jorm.datasource.url", container.getJdbcUrl() + "?allowMultiQueries=true");
+        p.setProperty("jorm.datasource.username", container.getUsername());
+        p.setProperty("jorm.datasource.password", container.getPassword());
+        return p;
+    }
+
     @BeforeClass
     public static void setup() throws IOException, SQLException {
         container = new MySQLContainer<>("mysql:8.0")

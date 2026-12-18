@@ -61,6 +61,15 @@ public class OracleTest extends AbstractDialectTest {
         return connection;
     }
 
+    @Override
+    protected java.util.Properties datasource() {
+        java.util.Properties p = new java.util.Properties();
+        p.setProperty("jorm.datasource.url", jdbcUrl());
+        p.setProperty("jorm.datasource.username", "system");
+        p.setProperty("jorm.datasource.password", container.getPassword());
+        return p;
+    }
+
     @BeforeClass
     public static void setup() throws IOException, SQLException {
         container = new OracleContainer("gvenzl/oracle-xe:21-slim-faststart")

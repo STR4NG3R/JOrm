@@ -27,6 +27,22 @@ public class Runner<T> extends CommonRunner {
         return this;
     }
 
+    private java.util.function.Consumer<String> writeListener;
+
+    /**
+     * Calls {@code listener} with the table name after each successful insert, update or delete
+     * made through this runner. {@code Jorm} uses it to invalidate cached queries.
+     */
+    public Runner<T> onWrite(java.util.function.Consumer<String> listener) {
+        this.writeListener = listener;
+        return this;
+    }
+
+    private int wrote(String table, int result) {
+        if (writeListener != null && table != null && !table.isEmpty()) writeListener.accept(table);
+        return result;
+    }
+
     public Runner<T> hardDelete(boolean hardDelete) {
         this.hardDelete = hardDelete;
         return this;
@@ -52,6 +68,11 @@ public class Runner<T> extends CommonRunner {
 
         ISOLATION(int value) {
             isolationValue = value;
+        }
+
+        /** The {@code java.sql.Connection.TRANSACTION_*} constant. */
+        public int value() {
+            return isolationValue;
         }
     }
 
@@ -397,7 +418,10 @@ public class Runner<T> extends CommonRunner {
             jdbcUtils.addParameters(ps, sqlParameter.getListParameters());
             int res = ps.executeUpdate();
             jormLogger.endRecord(alias);
-            return res;
+            java.util.regex.Matcher m = java.util.regex.Pattern
+                    .compile("^\\s*UPDATE\\s+(\\S+)", java.util.regex.Pattern.CASE_INSENSITIVE)
+                    .matcher(sqlParameter.getSql());
+            return wrote(m.find() ? m.group(1) : null, res);
         }
     }
 
@@ -451,7 +475,7 @@ public class Runner<T> extends CommonRunner {
             jdbcUtils.addParameters(stmt, deleteParam.getListParameters());
             int res = stmt.executeUpdate();
             jormLogger.endRecord(alias);
-            return res;
+            return wrote(delete.getBaseTableName(), res);
         }
     }
 
@@ -477,7 +501,7 @@ public class Runner<T> extends CommonRunner {
             jdbcUtils.addParameters(ps, sqlParameter.getListParameters());
             int res = ps.executeUpdate();
             jormLogger.endRecord(alias);
-            return res;
+            return wrote(processedEntity.tableName, res);
         }
     }
 
@@ -501,11 +525,11 @@ public class Runner<T> extends CommonRunner {
                         .where(
                                 processedEntity.getColumnId() + " = :id",
                                 (p) -> p.put("id", processedEntity.getColumnIdValue()));
-                return commonUpdate(u, processedEntity);
+                return wrote(processedEntity.getTableName(), commonUpdate(u, processedEntity));
             }
         }
 
-        return commonInsert(clazz, processedEntity);
+        return wrote(processedEntity.getTableName(), commonInsert(clazz, processedEntity));
     }
 
     public void insert(Class<T> clazz, List<T> data, int batchSize)
@@ -513,5 +537,6 @@ public class Runner<T> extends CommonRunner {
         Mapper<T> mapper = mapper();
         EntityMetaData processedEntity = mapper.mapFromEntity(data.get(0));
         commonBatchInsert(processedEntity, clazz, data, batchSize);
+        wrote(processedEntity.getTableName(), 0);
     }
 }
