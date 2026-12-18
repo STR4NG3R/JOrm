@@ -11,6 +11,19 @@ public final class Migrations {
     private Migrations() {
     }
 
+    /**
+     * Same as {@link #runOnStartup(MigrationConfig, Connection)}, taking the connection from
+     * {@code jorm} (the primary node) and the settings from the file it was built with.
+     */
+    public static List<String> runOnStartup(io.github.str4ng3r.connection.Jorm jorm)
+            throws IOException, SQLException {
+        MigrationConfig config = MigrationConfig.from(jorm.getConfig());
+        if (!config.isRunOnStartup()) return Collections.emptyList();
+        try (Connection connection = jorm.connection()) {
+            return runOnStartup(config, connection);
+        }
+    }
+
     /** Same as {@link #runOnStartup(MigrationConfig, Connection)} with {@link MigrationConfig#load()}. */
     public static List<String> runOnStartup(Connection connection) throws IOException, SQLException {
         return runOnStartup(MigrationConfig.load(), connection);

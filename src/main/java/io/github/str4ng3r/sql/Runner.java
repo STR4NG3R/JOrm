@@ -53,6 +53,11 @@ public class Runner<T> extends CommonRunner {
         ISOLATION(int value) {
             isolationValue = value;
         }
+
+        /** The {@code java.sql.Connection.TRANSACTION_*} constant. */
+        public int value() {
+            return isolationValue;
+        }
     }
 
     /**

@@ -43,6 +43,11 @@ public abstract class AbstractDialectTest {
     /** SQL dialect used to build the queries for this database. */
     protected abstract Constants.SqlDialect dialect();
 
+    /** Connection settings (url, username, password) of the running database, for tests that open their own pool. */
+    protected java.util.Properties datasource() {
+        throw new UnsupportedOperationException("datasource() is not implemented by " + getClass().getSimpleName());
+    }
+
     /**
      * Connection used by the UUID tests. Defaults to the shared one; PostgreSQL
      * overrides it with a strict connection (no {@code stringtype=unspecified}),
@@ -823,5 +828,73 @@ public abstract class AbstractDialectTest {
         ps.flush();
         r.out = bytes.toString().replace("\r\n", "\n");
         return r;
+    }
+
+    @Test
+    public void w6_jormManagesThePoolReplicasAndTransactions() throws Exception {
+        java.util.Properties p = datasource();
+        String url = p.getProperty("jorm.datasource.url");
+        p.setProperty("jorm.datasource.replicas", url + "," + url); // two read nodes (here: the same database)
+        p.setProperty("jorm.datasource.pool.max-size", "2");
+        p.setProperty("jorm.migrations.package", "testmigrations");
+        p.setProperty("jorm.migrations.run-on-startup", "true");
+
+        try (io.github.str4ng3r.connection.Jorm jorm = io.github.str4ng3r.connection.Jorm
+                .fromConfig(io.github.str4ng3r.connection.JormConfig.from(p))) {
+
+            // committed transaction
+            jorm.inTransaction(db -> db.<UserDao>runner()
+                    .insert(UserDao.class, InsertTest.newUser("Pool", "pool-committed@example.com")));
+
+            // rolled back transaction
+            try {
+                jorm.inTransaction(db -> {
+                    db.<UserDao>runner().insert(UserDao.class, InsertTest.newUser("Pool", "pool-rolledback@example.com"));
+                    throw new IllegalStateException("boom");
+                });
+                fail("expected the exception to propagate");
+            } catch (SQLException e) {
+                assertTrue(e.getCause() instanceof IllegalStateException);
+            }
+
+            assertEquals(1, jorm.<List<UserDao>>read(db -> db.<UserDao>runner()
+                    .select(SelectTest.userByEmail(dialect(), "pool-committed@example.com"), UserDao.class)).size());
+            assertEquals(0, jorm.<List<UserDao>>read(db -> db.<UserDao>runner()
+                    .select(SelectTest.userByEmail(dialect(), "pool-rolledback@example.com"), UserDao.class)).size());
+
+            // reads are read-only, the primary is not, and a returned connection is clean
+            assertTrue(jorm.read(db -> db.connection().isReadOnly()));
+            assertFalse(jorm.write(db -> db.connection().isReadOnly()));
+            assertTrue(jorm.write(db -> db.connection().getAutoCommit()));
+
+            // more threads than connections: everyone gets served, nobody sees an error
+            final List<Throwable> errors = new java.util.concurrent.CopyOnWriteArrayList<>();
+            List<Thread> threads = new ArrayList<>();
+            for (int t = 0; t < 6; t++) {
+                final int n = t;
+                Thread thread = new Thread(() -> {
+                    try {
+                        for (int i = 0; i < 5; i++) {
+                            jorm.<List<UserDao>>read(db -> db.<UserDao>runner().select(
+                                    SelectTest.userByEmail(dialect(), "pool-committed@example.com"), UserDao.class));
+                            jorm.inTransaction(db -> db.connection().createStatement().execute("SELECT 1 FROM users WHERE id = 1"));
+                        }
+                    } catch (Throwable e) {
+                        errors.add(e);
+                    }
+                });
+                threads.add(thread);
+                thread.start();
+            }
+            for (Thread thread : threads) thread.join();
+            assertTrue(errors.toString(), errors.isEmpty());
+
+            // migrations through the same pool
+            assertEquals(Arrays.asList("CreateMigThings1800000000100"),
+                    io.github.str4ng3r.migration.Migrations.runOnStartup(jorm));
+            assertEquals("CreateMigThings1800000000100", jorm.write(db ->
+                    new io.github.str4ng3r.migration.MigrationRunner(db.connection())
+                            .revert(io.github.str4ng3r.migration.MigrationLoader.fromPackage("testmigrations"))));
+        }
     }
 }

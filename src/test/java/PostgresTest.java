@@ -51,6 +51,15 @@ public class PostgresTest extends AbstractDialectTest {
         return strictConnection;
     }
 
+    @Override
+    protected java.util.Properties datasource() {
+        java.util.Properties p = new java.util.Properties();
+        p.setProperty("jorm.datasource.url", container.getJdbcUrl() + "?stringtype=unspecified");
+        p.setProperty("jorm.datasource.username", container.getUsername());
+        p.setProperty("jorm.datasource.password", container.getPassword());
+        return p;
+    }
+
     @BeforeClass
     public static void setup() throws IOException, SQLException {
         System.setProperty("api.version", "1.44");

@@ -9,7 +9,7 @@ Designed for environments where heavy ORMs are not ideal:
 - ⚡ Lightweight APIs
 - 🎯 Applications that require direct SQL control
 
-> **Less than 80KB. Single lightweight dependency, built on JDBC.**
+> **Less than 120KB. Single lightweight dependency, built on JDBC.**
 
 ---
 
@@ -17,7 +17,7 @@ Designed for environments where heavy ORMs are not ideal:
 
 | Feature | Description |
 |---|---|
-| 🪶 Lightweight | Less than 80KB jar |
+| 🪶 Lightweight | Less than 120KB jar |
 | 🔗 Single dependency | Only the zero-dependency query builder, on top of JDBC |
 | 🔨 Query Builder | Fluent API for SELECT, INSERT, UPDATE, DELETE |
 | 🗺️ Auto mapping | Automatic entity mapping via annotations |
@@ -835,7 +835,7 @@ Things to know:
 
 ## Concurrency & Connection Management
 
-JOrm operates directly on a raw JDBC `Connection` — it never opens or closes it, it only uses it. This keeps the library tiny and predictable, but it means **connection lifecycle and concurrency are your responsibility**.
+By default JOrm operates directly on a raw JDBC `Connection` — it never opens or closes it, it only uses it. This keeps the library tiny and predictable, but it means **connection lifecycle and concurrency are your responsibility**. If you would rather not manage them, [let JOrm do it](#let-jorm-manage-the-connections-pool-and-read-replicas) with the built-in pool, configured from `jorm.properties`.
 
 ### The threading model in one rule
 
@@ -852,6 +852,86 @@ What is **not** safe to share:
 - A `java.sql.Connection` — JDBC connections are single-threaded by contract, and transactions mutate `autoCommit` on the connection
 
 So in any concurrent application you should pull a fresh connection from a **connection pool** for each unit of work, wrap it in a `Runner`, and release it when done. Creating a `Runner` is cheap — it's just a thin wrapper.
+
+### Let JOrm manage the connections (pool and read replicas)
+
+Put the connection in `jorm.properties` (the same file the [migrations](#configuration-file-and-command-line) use) and JOrm opens, pools and closes the connections for you. No new dependency: the pool is part of the jar.
+
+```properties
+jorm.datasource.url=jdbc:mysql://primary.db:3306/app
+jorm.datasource.username=app
+jorm.datasource.password=${DB_PASS}
+
+# optional
+jorm.datasource.pool.max-size=10          # connections per node (default 10)
+jorm.datasource.pool.timeout-ms=30000     # wait for a free connection (default 30000)
+jorm.datasource.driver=com.mysql.cj.jdbc.Driver   # only if your driver is not auto-registered
+```
+
+Create one `Jorm` when the application starts, share it between threads, and close it when the application stops:
+
+```java
+Jorm jorm = Jorm.fromProperties();      // reads jorm.properties
+
+List<UserDao> users = jorm.read(db ->
+        db.<UserDao>runner().select(selector, UserDao.class));
+
+jorm.write(db ->
+        db.<UserDao>runner().insert(UserDao.class, user));
+
+jorm.inTransaction(db -> {              // commit when it returns, rollback when it throws
+    db.<UserDao>runner().insert(UserDao.class, user);
+    db.<OrderDao>runner().insert(OrderDao.class, order);
+});
+
+jorm.close();                           // on shutdown
+```
+
+| Method | Node | Notes |
+|---|---|---|
+| `read(db -> ...)` | replica (round robin) | read-only connection; returns the result of the lambda |
+| `write(db -> ...)` | primary | each statement auto-commits; returns the result |
+| `transaction(db -> ...)` | primary | returns the result; also `transaction(ISOLATION.SERIALIZABLE, db -> ...)` |
+| `inTransaction(db -> ...)` | primary | same, with no result; also with an isolation level |
+| `connection()` / `readConnection()` | primary / replica | a pooled connection you close yourself, e.g. for a `MigrationRunner` |
+
+`db.runner()` gives you a `Runner` on the leased connection (one per entity type); `db.connection()` gives you the `Connection`. Do not keep either after the lambda returns: the connection goes back to the pool. If the lambda throws something that is not an `SQLException`, it is wrapped in one (as in `Runner.transaction`).
+
+**Read replicas (cluster).** Databases such as MySQL (or Aurora/RDS) have one node that accepts writes and several read-only nodes. List the read nodes and `read(...)` spreads over them; writes and transactions always go to the primary:
+
+```properties
+jorm.datasource.url=jdbc:mysql://primary.db:3306/app
+jorm.datasource.replicas=jdbc:mysql://replica1.db:3306/app,jdbc:mysql://replica2.db:3306/app
+
+# optional
+jorm.datasource.replicas-username=readonly          # default: the primary's username
+jorm.datasource.replicas-password=${DB_READ_PASS}   # default: the primary's password
+jorm.datasource.replica-retry-ms=10000              # how long a replica that failed is skipped (default 10000)
+jorm.datasource.fallback-to-primary=true            # read from the primary when no replica works (default true)
+```
+
+- Each node has its own pool of `pool.max-size` connections.
+- Replicas are used in turn. One that fails to connect is skipped for `replica-retry-ms` and then tried again. A replica that is only busy (pool full) is not marked as failed.
+- When no replica is available the read goes to the primary. With `fallback-to-primary=false` it fails instead, and the replicas are tried even inside the retry window.
+- Replicas can lag behind the primary. A read that must see a write you just made belongs in `write(...)`, not in `read(...)`.
+- Reads on a replica use `Connection.setReadOnly(true)`, so a write attempted there fails on engines that enforce it (PostgreSQL, MySQL).
+- With no `replicas` configured, `read(...)` uses the primary and the connection stays writable.
+- A replica list is static. Cluster endpoints that already balance by DNS (Aurora reader endpoint, RDS Proxy) can go in `jorm.datasource.replicas` as a single URL. Promoting a new primary after a failover is not handled: point `url` at an endpoint that follows the primary.
+
+**What the pool does.** A connection comes back to the pool when the lambda ends, and an unfinished transaction is rolled back and auto-commit and read-only are restored, so the next user gets a clean one. Idle connections that rested for a few seconds are validated before reuse and replaced if dead. It does not have max lifetime, connection leak detection or metrics: for that, keep using HikariCP and pass its connections to `Runner`, as below.
+
+**Migrations.** `Migrations.runOnStartup(jorm)` takes a connection from the primary and applies the pending migrations if `jorm.migrations.run-on-startup=true`.
+
+**Lambda.** Set `jorm.datasource.pool.max-size=1` and build the `Jorm` in a static field so warm invocations reuse it.
+
+**Spring.** Expose it as a bean that closes with the context. Do not use it inside `@Transactional` methods: `Jorm` manages its own transactions on its own connections.
+
+```java
+@Bean(destroyMethod = "close")
+public Jorm jorm() throws IOException {
+    return Jorm.fromProperties();
+}
+```
 
 ### Plain JDBC
 
@@ -1263,7 +1343,7 @@ JOrm does not try to abstract SQL away. It gives you:
 - **Built-in metrics** without any extra dependency
 - A **near-zero startup cost** — no reflection scanning, no proxy generation, no context initialization
 
-Because of its **< 80KB footprint** and **single lightweight dependency**, JOrm is especially well-suited for:
+Because of its **< 120KB footprint** and **single lightweight dependency**, JOrm is especially well-suited for:
 
 - AWS Lambda and other FaaS platforms where cold start time matters
 - Microservices that need a small, auditable dependency tree
