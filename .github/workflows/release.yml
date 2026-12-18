@@ -3,7 +3,9 @@ name: Release jar
 # Publishes a GitHub Release with the jar when a new version appears:
 #   * push to main: if the version in pom.xml has no tag yet, it creates the tag and the release;
 #   * push of a tag like 1.4.0: builds that tag and creates (or updates) its release.
-# To release, bump <version> in pom.xml and merge to main. Versions already tagged are skipped.
+# The notes of the release are the section of that version in CHANGELOG.md (generated notes if it has none).
+# To release, add the section to CHANGELOG.md, bump <version> in pom.xml and merge to main.
+# A version that is already tagged is not built again, but its release notes are kept in sync with CHANGELOG.md.
 on:
   push:
     branches: [main]
@@ -48,6 +50,22 @@ jobs:
             echo "skip=true" >> "$GITHUB_OUTPUT"
           fi
 
+      - name: Notes from CHANGELOG.md
+        id: notes
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          touch release-notes.md
+          if [ -f CHANGELOG.md ]; then
+            awk -v v="$VERSION" 'index($0, "## [" v "]") == 1 {found=1; next} found && index($0, "## [") == 1 {exit} found {print}' \
+              CHANGELOG.md | sed '/./,$!d' > release-notes.md
+          fi
+          if grep -q '[^[:space:]]' release-notes.md; then
+            echo "found=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "CHANGELOG.md has no section for $VERSION"
+          fi
+
       # Tests run against real databases (Testcontainers), which the runner provides through Docker.
       - name: Build and test
         if: steps.version.outputs.skip != 'true'
@@ -60,9 +78,24 @@ jobs:
           VERSION: ${{ steps.version.outputs.version }}
         run: |
           FILES=("target/jorm-$VERSION.jar" "target/jorm-$VERSION-sources.jar" "target/jorm-$VERSION-javadoc.jar")
+          NOTES=(--generate-notes)
+          if [ "${{ steps.notes.outputs.found }}" = "true" ]; then NOTES=(--notes-file release-notes.md); fi
           if gh release view "$VERSION" > /dev/null 2>&1; then
             gh release upload "$VERSION" "${FILES[@]}" --clobber
+            if [ "${{ steps.notes.outputs.found }}" = "true" ]; then gh release edit "$VERSION" --notes-file release-notes.md; fi
           else
             gh release create "$VERSION" "${FILES[@]}" \
-              --target "$GITHUB_SHA" --title "$VERSION" --generate-notes
+              --target "$GITHUB_SHA" --title "$VERSION" "${NOTES[@]}"
+          fi
+
+      - name: Keep the notes of the current release in sync
+        if: steps.version.outputs.skip == 'true' && steps.notes.outputs.found == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          if gh release view "$VERSION" > /dev/null 2>&1; then
+            gh release edit "$VERSION" --notes-file release-notes.md
+          else
+            echo "Tag $VERSION has no GitHub Release, nothing to update"
           fi
