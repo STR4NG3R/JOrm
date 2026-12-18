@@ -17,21 +17,50 @@ Designed for environments where heavy ORMs are not ideal:
 
 | Feature | Description |
 |---|---|
-| 🪶 [Lightweight](#why-jorm) | Less than 80KB jar |
-| 🔗 [Single dependency](#installation) | Only the zero-dependency query builder, on top of JDBC |
-| 🔨 [Query Builder](#dynamic-query-builder) | Fluent API for SELECT, INSERT, UPDATE, DELETE |
-| 🗺️ [Auto mapping](#entity) | Automatic entity mapping via annotations |
-| ✋ [Manual mapping](#manual-mapping) | Full control via `ResultSet` consumer |
-| 📄 [Pagination](#pagination) | Built-in paginated queries with metadata |
-| 🧭 [Cursor pagination](#cursor-pagination) | Keyset pagination: constant cost per page, no `COUNT`, stable under concurrent writes |
-| 🔀 [Upsert](#insert--update-upsert) | Smart insert — updates if record exists |
-| 📦 [Batch Insert](#batch-insert) | Efficient bulk inserts with configurable batch size |
-| 🗑️ [Soft Delete](#soft-delete) | `@DeletedAt` annotation, transparent filtering |
-| 🔗 [Joins](#dynamic-query-builder) | INNER, LEFT, RIGHT and CROSS joins in the query builder |
-| 📥 [WHERE IN](#where-in) | Bind a collection and it expands to one `?` per element |
-| 🔁 [Transactions](#transactions) | Callback-style or manual commit/rollback with isolation levels |
-| 🧬 [Migrations](#migrations) | Versioned schema changes: `create` / `generate` / `run` / `revert` |
-| 📊 [Metrics](#metrics) | Per-query performance tracking with slow query detection |
+| 🪶 Lightweight | Less than 80KB jar |
+| 🔗 Single dependency | Only the zero-dependency query builder, on top of JDBC |
+| 🔨 Query Builder | Fluent API for SELECT, INSERT, UPDATE, DELETE |
+| 🗺️ Auto mapping | Automatic entity mapping via annotations |
+| ✋ Manual mapping | Full control via `ResultSet` consumer |
+| 📄 Pagination | Built-in paginated queries with metadata |
+| 🧭 Cursor pagination | Keyset pagination: constant cost per page, no `COUNT`, stable under concurrent writes |
+| 🔀 Upsert | Smart insert — updates if record exists |
+| 📦 Batch Insert | Efficient bulk inserts with configurable batch size |
+| 🗑️ Soft Delete | `@DeletedAt` annotation, transparent filtering |
+| 🔗 Joins | INNER, LEFT, RIGHT and CROSS joins in the query builder |
+| 📥 WHERE IN | Bind a collection and it expands to one `?` per element |
+| 🔁 Transactions | Callback-style or manual commit/rollback with isolation levels |
+| 🧬 Migrations | Versioned schema changes: `create` / `generate` / `run` / `revert` |
+| 📊 Metrics | Per-query performance tracking with slow query detection |
+
+---
+
+## Table of Contents
+
+- [Features](#features)
+- [Installation](#installation)
+- [Entity](#entity)
+- [SELECT](#select)
+- [Pagination](#pagination)
+- [Cursor Pagination](#cursor-pagination)
+- [Insert / Update (Upsert)](#insert--update-upsert)
+- [Batch Insert](#batch-insert)
+- [UPDATE](#update)
+- [DELETE](#delete)
+- [Soft Delete](#soft-delete)
+- [Dynamic Query Builder](#dynamic-query-builder)
+- [WHERE IN](#where-in)
+- [Transactions](#transactions)
+- [Migrations](#migrations)
+- [Concurrency & Connection Management](#concurrency--connection-management)
+- [Relationships (OneToMany / ManyToOne)](#relationships-onetomany--manytoone)
+- [Metrics](#metrics)
+- [Debug Logging](#debug-logging)
+- [Caching](#caching)
+- [Why JOrm?](#why-jorm)
+- [Testing](#testing)
+- [Why JOrm Exists](#why-jorm-exists)
+- [License](#license)
 
 ---
 
