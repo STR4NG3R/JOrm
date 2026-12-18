@@ -3,6 +3,28 @@
 All notable changes to JOrm are documented here. The section of each version is also used as the
 notes of its GitHub Release.
 
+## [1.5.0] - 2026-12-18
+
+### Changed (breaking)
+
+- `Jorm` now has the same methods as `Runner`: `select`, `selectPaginated`, `selectCursor`,
+  `insert`, `update` and `delete`. Each call takes a free connection from the pool and gives it
+  back; selects go to a replica and writes to the primary.
+  - Removed `Jorm.read(db -> ...)`, `Jorm.write(db -> ...)` and `Session` (`db.runner()`).
+    Replace `jorm.read(db -> db.<UserDao>runner().select(s, UserDao.class))` with
+    `jorm.select(s, UserDao.class)`, and `jorm.write(...)` with `jorm.insert/update/delete(...)`.
+  - `transaction` and `inTransaction` receive a `Transaction` (`tx`) with the same methods:
+    `tx.insert(UserDao.class, user)` instead of `db.<UserDao>runner().insert(UserDao.class, user)`.
+    `tx.connection()` is still there for raw JDBC.
+
+### Added
+
+- `jorm.primary()`: the same methods with the selects on the primary node, for a read that must
+  see a write you just made.
+- `Runner.countWith(source)`, so `CursorPage.withCount()` takes its own connection when the one of
+  the page is already back in the pool. `Jorm` uses it.
+
+
 ## [1.4.0] - 2026-12-18
 
 ### Added
@@ -17,7 +39,7 @@ notes of its GitHub Release.
   `scripts/jorm-migrate.sh` offer `create`, `generate`, `run`, `revert` and `show`.
   `MigrationLoader.fromPackage` finds the migrations in a directory or a jar.
 - **Connection management.** `Jorm.fromProperties()` opens, pools and closes connections for you
-  (`read`, `write`, `transaction`, `inTransaction`). The pool is part of the jar, bounded, validates
+  (`read`, `write`, `transaction`, `inTransaction`; replaced in 1.5.0). The pool is part of the jar, bounded, validates
   idle connections and resets them when they come back. Configured with `jorm.datasource.*`.
 - **Read replicas.** `jorm.datasource.replicas` lists read-only nodes: reads go to them in turn,
   writes and transactions to the primary. A replica that fails is skipped for a while, and reads
@@ -103,6 +125,7 @@ notes of its GitHub Release.
 
 - First release.
 
+[1.5.0]: https://github.com/STR4NG3R/JOrm/releases/tag/1.5.0
 [1.4.0]: https://github.com/STR4NG3R/JOrm/releases/tag/1.4.0
 [1.3.0]: https://github.com/STR4NG3R/JOrm/releases/tag/1.3.0
 [1.2.0]: https://github.com/STR4NG3R/JOrm/releases/tag/1.2.0

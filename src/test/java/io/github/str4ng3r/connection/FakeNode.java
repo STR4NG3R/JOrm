@@ -24,6 +24,8 @@ class FakeNode implements ConnectionPool.Factory {
 
     final AtomicInteger attempts = new AtomicInteger();
     final AtomicInteger opened = new AtomicInteger();
+    /** Statements prepared on this node; each one fails on purpose (there is no real database). */
+    final AtomicInteger statements = new AtomicInteger();
     final List<Conn> connections = new CopyOnWriteArrayList<>();
     volatile boolean down;
 
@@ -47,6 +49,9 @@ class FakeNode implements ConnectionPool.Factory {
                 case "rollback": state.rollbacks.incrementAndGet(); return null;
                 case "getTransactionIsolation": return state.isolation;
                 case "setTransactionIsolation": state.isolation = (Integer) args[0]; return null;
+                case "prepareStatement":
+                    statements.incrementAndGet();
+                    throw new SQLException("fake node: no database behind it");
                 case "hashCode": return System.identityHashCode(proxy);
                 case "equals": return proxy == args[0];
                 case "toString": return "FakeConnection";
