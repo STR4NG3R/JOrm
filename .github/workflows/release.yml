@@ -1,0 +1,68 @@
+name: Release jar
+
+# Publishes a GitHub Release with the jar when a new version appears:
+#   * push to main: if the version in pom.xml has no tag yet, it creates the tag and the release;
+#   * push of a tag like 1.4.0: builds that tag and creates (or updates) its release.
+# To release, bump <version> in pom.xml and merge to main. Versions already tagged are skipped.
+on:
+  push:
+    branches: [main]
+    tags: ['[0-9]+.[0-9]+.[0-9]+']
+  workflow_dispatch:
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0   # needs the existing tags
+
+      - name: Setup Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 21
+          cache: maven
+
+      - name: Work out the version
+        id: version
+        run: |
+          VERSION=$(mvn -q -ntp -DforceStdout help:evaluate -Dexpression=project.version)
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          if [ "$GITHUB_REF_TYPE" = "tag" ]; then
+            if [ "$GITHUB_REF_NAME" != "$VERSION" ]; then
+              echo "::error::Tag $GITHUB_REF_NAME does not match the pom.xml version $VERSION"
+              exit 1
+            fi
+          elif git rev-parse -q --verify "refs/tags/$VERSION" > /dev/null; then
+            echo "Version $VERSION is already tagged. Bump <version> in pom.xml to publish a new release."
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      # Tests run against real databases (Testcontainers), which the runner provides through Docker.
+      - name: Build and test
+        if: steps.version.outputs.skip != 'true'
+        run: mvn -B -ntp -Dgpg.skip=true verify
+
+      - name: Create the tag and the release
+        if: steps.version.outputs.skip != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          FILES=("target/jorm-$VERSION.jar" "target/jorm-$VERSION-sources.jar" "target/jorm-$VERSION-javadoc.jar")
+          if gh release view "$VERSION" > /dev/null 2>&1; then
+            gh release upload "$VERSION" "${FILES[@]}" --clobber
+          else
+            gh release create "$VERSION" "${FILES[@]}" \
+              --target "$GITHUB_SHA" --title "$VERSION" --generate-notes
+          fi
