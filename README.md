@@ -17,21 +17,21 @@ Designed for environments where heavy ORMs are not ideal:
 
 | Feature | Description |
 |---|---|
-| 🪶 Lightweight | Less than 80KB jar |
-| 🔗 Single dependency | Only the zero-dependency query builder, on top of JDBC |
-| 🔨 Query Builder | Fluent API for SELECT, INSERT, UPDATE, DELETE |
-| 🗺️ Auto mapping | Automatic entity mapping via annotations |
-| ✋ Manual mapping | Full control via `ResultSet` consumer |
-| 📄 Pagination | Built-in paginated queries with metadata |
-| 🧭 Cursor pagination | Keyset pagination: constant cost per page, no `COUNT`, stable under concurrent writes |
-| 🔀 Upsert | Smart insert — updates if record exists |
-| 📦 Batch Insert | Efficient bulk inserts with configurable batch size |
-| 🗑️ Soft Delete | `@DeletedAt` annotation, transparent filtering |
-| 🔗 Joins | INNER, LEFT, RIGHT and CROSS joins in the query builder |
-| 📥 WHERE IN | Bind a collection and it expands to one `?` per element |
-| 🔁 Transactions | Callback-style or manual commit/rollback with isolation levels |
-| 🧬 Migrations | Versioned schema changes: `create` / `generate` / `run` / `revert` |
-| 📊 Metrics | Per-query performance tracking with slow query detection |
+| 🪶 [Lightweight](#why-jorm) | Less than 80KB jar |
+| 🔗 [Single dependency](#installation) | Only the zero-dependency query builder, on top of JDBC |
+| 🔨 [Query Builder](#dynamic-query-builder) | Fluent API for SELECT, INSERT, UPDATE, DELETE |
+| 🗺️ [Auto mapping](#entity) | Automatic entity mapping via annotations |
+| ✋ [Manual mapping](#manual-mapping) | Full control via `ResultSet` consumer |
+| 📄 [Pagination](#pagination) | Built-in paginated queries with metadata |
+| 🧭 [Cursor pagination](#cursor-pagination) | Keyset pagination: constant cost per page, no `COUNT`, stable under concurrent writes |
+| 🔀 [Upsert](#insert--update-upsert) | Smart insert — updates if record exists |
+| 📦 [Batch Insert](#batch-insert) | Efficient bulk inserts with configurable batch size |
+| 🗑️ [Soft Delete](#soft-delete) | `@DeletedAt` annotation, transparent filtering |
+| 🔗 [Joins](#dynamic-query-builder) | INNER, LEFT, RIGHT and CROSS joins in the query builder |
+| 📥 [WHERE IN](#where-in) | Bind a collection and it expands to one `?` per element |
+| 🔁 [Transactions](#transactions) | Callback-style or manual commit/rollback with isolation levels |
+| 🧬 [Migrations](#migrations) | Versioned schema changes: `create` / `generate` / `run` / `revert` |
+| 📊 [Metrics](#metrics) | Per-query performance tracking with slow query detection |
 
 ---
 
@@ -649,6 +649,93 @@ migrations.revert(list);    // reverts the most recent one, returns its name (nu
 - PostgreSQL rolls DDL back. MySQL and Oracle commit DDL implicitly, so a failing migration can leave partial changes there; keep one logical change per migration.
 - Migrations are not coordinated between processes. Run them from one place at startup, not from every Lambda or replica at once.
 - Use a connection you own, as with `Runner.transaction`. Do not run it inside a Spring `@Transactional` method.
+
+### Example: refactoring a table
+
+A migration can use the same query builders as the rest of your code. This one moves the inactive orders out of `orders` into `orders_archive`, deletes them from the original table, and only then drops the `status` column that nothing needs anymore.
+
+The archive entity keeps the original id in its own column, because `Runner.insert` generates a new `@Id`:
+
+```java
+@Entity(name = "orders_archive")
+public class OrderArchiveDao {
+    @Id      Integer id;
+    @Column  Integer orderId;   // id the row had in "orders"
+    @Column  String name;
+    // constructors and getters omitted
+}
+```
+
+`OrderDao` maps `orders` (`id`, `name`, `status`) and `OrderSummaryDao` maps the same table without `status`:
+
+```java
+public class ArchiveInactiveOrders1800000000010 implements Migration {
+
+    @Override
+    public void up(MigrationContext ctx) throws Exception {
+        Connection c = ctx.getConnection();
+
+        // 1. destination table, generated from its entity
+        for (String sql : MigrationGenerator.diff(c, OrderArchiveDao.class).getUp())
+            ctx.execute(sql);
+
+        // 2. copy the inactive orders
+        List<OrderSummaryDao> inactive = new Runner<OrderSummaryDao>(c).select(
+                new Selector()
+                        .select("orders", "id", "name")
+                        .where("status = :status", p -> p.put("status", "inactive"))
+                        .orderBy("id", Order.ASC),
+                OrderSummaryDao.class);
+        Runner<OrderArchiveDao> archive = new Runner<>(c);
+        for (OrderSummaryDao row : inactive)
+            archive.insert(OrderArchiveDao.class, new OrderArchiveDao(row.getId(), row.getName()));
+
+        // 3. delete them from the original, checking that nothing else was touched
+        int deleted = new Runner<OrderSummaryDao>(c).delete(
+                new Delete().from("orders").where("status = :status", p -> p.put("status", "inactive")),
+                true); // hard delete
+        if (deleted != inactive.size())
+            throw new IllegalStateException("Copied " + inactive.size() + " rows but deleted " + deleted);
+
+        // 4. nothing needs the column anymore
+        ctx.execute("ALTER TABLE orders DROP COLUMN status");
+    }
+
+    @Override
+    public void down(MigrationContext ctx) throws Exception {
+        Connection c = ctx.getConnection();
+
+        ctx.execute("ALTER TABLE orders ADD status VARCHAR(255)");
+        // the rows that stayed in the table were the active ones
+        SqlParameter markActive = new Update().from("orders")
+                .setColumnsValuesToUpdate(v -> v.put("status", "active"))
+                .where("status IS NULL", p -> { })
+                .getSqlAndParameters();
+        ctx.execute(markActive.getSql(), markActive.getListParameters().toArray());
+
+        // move the archived rows back, keeping their original ids
+        List<OrderArchiveDao> archived = new Runner<OrderArchiveDao>(c).select(
+                new Selector().select("orders_archive", "orderId", "name").orderBy("orderId", Order.ASC),
+                OrderArchiveDao.class);
+        for (OrderArchiveDao row : archived) {
+            String sql = new Insert("OrderDao").setTable("orders")
+                    .setColumns("id", "name", "status")
+                    .setValues(row.getOrderId(), row.getName(), "inactive")
+                    .getSql();
+            ctx.execute(sql, row.getOrderId(), row.getName(), "inactive");
+        }
+
+        ctx.execute("DROP TABLE orders_archive");
+    }
+}
+```
+
+Things this example shows:
+
+- `ctx.getConnection()` gives the migration's own transaction, so every `Runner` call inside it commits or rolls back together with the migration.
+- The row count is checked before dropping anything. If it does not match, the exception rolls everything back (on MySQL and Oracle the DDL steps cannot be rolled back, which is why the check comes first).
+- `down` uses the `Insert` builder through `ctx.execute` to keep the original ids, which `Runner.insert` would not do.
+- Order matters: copy, then delete, then drop the column. Doing it in the reverse order loses the data.
 
 ### Configuration file and command line
 
