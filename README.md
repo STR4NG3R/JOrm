@@ -15,7 +15,7 @@ Designed for environments where heavy ORMs are not ideal:
 
 ---
 
-## Features
+## [Features](#table-of-contents)
 
 | Feature | Description |
 |---|---|
@@ -66,7 +66,7 @@ Designed for environments where heavy ORMs are not ideal:
 
 ---
 
-## Installation
+## [Installation](#table-of-contents)
 
 ```xml
 <dependency>
@@ -78,7 +78,7 @@ Designed for environments where heavy ORMs are not ideal:
 
 ---
 
-## Entity
+## [Entity](#table-of-contents)
 
 Annotate your class with `@Entity` and mark fields with the provided annotations:
 
@@ -122,7 +122,7 @@ public class UserDao {
 
 ---
 
-## SELECT
+## [SELECT](#table-of-contents)
 
 ```java
 Selector selector = new Selector()
@@ -137,7 +137,7 @@ List<UserDao> users = new Runner<UserDao>(connection)
         .select(selector, UserDao.class);
 ```
 
-### Manual Mapping
+### [Manual Mapping](#table-of-contents)
 
 When you need full control over the mapping:
 
@@ -187,7 +187,7 @@ This keeps mapping logic in one place without coupling the entity to the ORM —
 
 ---
 
-## Pagination
+## [Pagination](#table-of-contents)
 
 ```java
 Page<UserDao> page = new Runner<UserDao>(connection)
@@ -219,7 +219,7 @@ Page<UserDao> page = new Runner<UserDao>(connection)
         ));
 ```
 
-### One result type: `Page<T>`
+### [One result type: `Page<T>`](#table-of-contents)
 
 Both `selectPaginated` (offset) and `selectCursor` (keyset) return a `Page<T>`, so the calling code does not care which style produced it:
 
@@ -242,7 +242,7 @@ Metadata that only makes sense for one style is `null` on the other:
 
 Existing code keeps compiling: the offset result is an `OffsetPage<T>`, which still is a `Template<List<T>>`.
 
-### What each one returns
+### [What each one returns](#table-of-contents)
 
 Same type, different fields filled in. Offset (`selectPaginated`), page 2 of 12:
 
@@ -284,7 +284,7 @@ On the last cursor page `nextCursor` is `null`. The cursor token above is illust
 
 For the frontend: with offset you can request any page number; with cursor you can only request the next page, by sending back the `nextCursor` of the previous response. Field names are the same in both, so a client can read `data`, `pageSize` and `hasNext` without knowing which style the backend used.
 
-### Offset or cursor?
+### [Offset or cursor?](#table-of-contents)
 
 | | `selectPaginated` (offset) | `selectCursor` (keyset) |
 |---|---|---|
@@ -298,7 +298,7 @@ Use offset for small/medium tables and UIs with page numbers. Use cursor for fee
 
 ---
 
-## Cursor Pagination
+## [Cursor Pagination](#table-of-contents)
 
 Offset pagination (`selectPaginated`) runs a `COUNT(*)` and an `OFFSET` that gets slower on deep pages, and can skip or repeat rows if data changes between requests. `selectCursor` uses **keyset pagination** instead: each page filters by the last row seen, so the cost is constant and no `COUNT` is executed.
 
@@ -326,7 +326,7 @@ Manual mapping works too; the order columns must be in the SELECT list so JOrm c
 Page<UserDao> page = runner.selectCursor(20, cursor, selector, UserDao.MAPPER);
 ```
 
-### Optional total count
+### [Optional total count](#table-of-contents)
 
 Cursor pages do not run a `COUNT` by default, which is what keeps them cheap. When you need the total (for example to show "1,234 results"), opt in by chaining `withCount()` on the result:
 
@@ -368,7 +368,7 @@ Things to know:
 
 ---
 
-## Insert / Update (Upsert)
+## [Insert / Update (Upsert)](#table-of-contents)
 
 `insert()` behaves as an upsert — if the entity has a non-null `@Id`, JOrm checks if the record exists first:
 
@@ -403,7 +403,7 @@ new Runner<UserDao>(connection)
 
 ---
 
-## Batch Insert
+## [Batch Insert](#table-of-contents)
 
 Insert large collections efficiently with a configurable batch size:
 
@@ -418,7 +418,7 @@ JOrm handles partial commits automatically — if the list size is not a multipl
 
 ---
 
-## UPDATE
+## [UPDATE](#table-of-contents)
 
 Use the `Update` builder for explicit updates with full control:
 
@@ -432,7 +432,7 @@ new Runner<Void>(connection)
         );
 ```
 
-### Excluding columns
+### [Excluding columns](#table-of-contents)
 
 `excludeColumns(...)` removes columns from the generated `SET` clause, even if you added them to the value map. This is handy when you build the column map generically but want to keep certain fields untouched (for example, never overwrite `password`):
 
@@ -454,9 +454,9 @@ new Runner<Void>(connection)
 
 ---
 
-## DELETE
+## [DELETE](#table-of-contents)
 
-### Query Builder
+### [Query Builder](#table-of-contents)
 
 ```java
 new Runner<Void>(connection)
@@ -468,7 +468,7 @@ new Runner<Void>(connection)
         );
 ```
 
-### Entity
+### [Entity](#table-of-contents)
 
 ```java
 UserDao user = new UserDao();
@@ -480,7 +480,7 @@ new Runner<UserDao>(connection)
 
 ---
 
-## Soft Delete
+## [Soft Delete](#table-of-contents)
 
 Add `@DeletedAt` to your entity and JOrm handles the rest transparently.
 
@@ -505,7 +505,7 @@ List<UserDao> all = new Runner<UserDao>(connection)
 
 ---
 
-## Dynamic Query Builder
+## [Dynamic Query Builder](#table-of-contents)
 
 Build queries conditionally without string concatenation:
 
@@ -537,7 +537,7 @@ All parameters are bound as named parameters — no string interpolation, no SQL
 
 ---
 
-## WHERE IN
+## [WHERE IN](#table-of-contents)
 
 Bind a `Collection` to a named parameter and JOrm expands it to one `?` per element automatically:
 
@@ -556,11 +556,11 @@ A single-element collection works the same way, expanding to a single placeholde
 
 ---
 
-## Transactions
+## [Transactions](#table-of-contents)
 
 JOrm provides full transaction support directly on the `Runner`. All operations share the same `Connection`, so wrapping them in a transaction is straightforward.
 
-### Automatic — callback style (recommended)
+### [Automatic — callback style (recommended)](#table-of-contents)
 
 The `transaction()` method handles commit and rollback for you:
 
@@ -575,7 +575,7 @@ new Runner<Void>(connection)
 
 If the callback throws, JOrm calls `rollback()` and rethrows the exception wrapped in `SQLException`. If it succeeds, JOrm calls `commit()` automatically.
 
-### With isolation level
+### [With isolation level](#table-of-contents)
 
 ```java
 new Runner<Void>(connection)
@@ -595,7 +595,7 @@ Available isolation levels:
 | Repeatable Read | `ISOLATION.REPEATABLE_READ` |
 | Serializable | `ISOLATION.SERIALIZABLE` |
 
-### Manual control
+### [Manual control](#table-of-contents)
 
 For more granular control you can manage the transaction lifecycle yourself:
 
@@ -613,7 +613,7 @@ try {
 }
 ```
 
-### Example: several steps, one transaction
+### [Example: several steps, one transaction](#table-of-contents)
 
 A batch of sales is waiting in `sales_pool`. In one transaction the code reads the amounts, calculates the average in Java, saves it in `sales_summary` and takes the batch out of the pool. This one uses [`Jorm`](#let-jorm-manage-the-connections-pool-and-read-replicas), which commits when the lambda returns and rolls back when it throws; with your own connection, use `Runner.transaction` the same way.
 
@@ -655,13 +655,13 @@ public double processBatch(Jorm jorm, String batch) throws SQLException {
 
 ---
 
-## Migrations
+## [Migrations](#table-of-contents)
 
 A migration is a class with `up()` and `down()`, its name ends with a
 millisecond timestamp (that is the execution order), and applied migrations are recorded in a
 `migrations` table that JOrm creates on first use. PostgreSQL, MySQL and Oracle are detected from the connection.
 
-### Create an empty migration
+### [Create an empty migration](#table-of-contents)
 
 From the terminal, in the root of your Maven project (needs `jorm.migrations.package` in [`jorm.properties`](#configuration-file-and-command-line)):
 
@@ -694,7 +694,7 @@ public class SeedRoles1734486834000 implements Migration {
 }
 ```
 
-### Generate from your entities
+### [Generate from your entities](#table-of-contents)
 
 `generate` compares the `@Entity` classes with the live database and writes a migration with the difference:
 
@@ -716,7 +716,7 @@ What it does and does not do:
 - `@CreatedAt` / `@UpdatedAt` columns get `DEFAULT CURRENT_TIMESTAMP`. Other columns are nullable.
 - Indexes, foreign keys and unique constraints are not generated; add them in a hand-written migration.
 
-### Run and revert
+### [Run and revert](#table-of-contents)
 
 ```java
 MigrationRunner migrations = new MigrationRunner(connection);
@@ -733,7 +733,7 @@ migrations.revert(list);    // reverts the most recent one, returns its name (nu
 - Migrations are not coordinated between processes. Run them from one place at startup, not from every Lambda or replica at once.
 - Use a connection you own, as with `Runner.transaction`. Do not run it inside a Spring `@Transactional` method.
 
-### Example: refactoring a table
+### [Example: refactoring a table](#table-of-contents)
 
 A migration can use the same query builders as the rest of your code. This one moves the inactive orders out of `orders` into `orders_archive`, deletes them from the original table, and only then drops the `status` column that nothing needs anymore.
 
@@ -820,7 +820,7 @@ Things this example shows:
 - `down` uses the `Insert` builder through `ctx.execute` to keep the original ids, which `Runner.insert` would not do.
 - Order matters: copy, then delete, then drop the column. Doing it in the reverse order loses the data.
 
-### Configuration file and command line
+### [Configuration file and command line](#table-of-contents)
 
 A `jorm.properties` file on the classpath says where the migrations are and whether they run when the application starts:
 
@@ -875,11 +875,11 @@ Things to know:
 
 ---
 
-## Concurrency & Connection Management
+## [Concurrency & Connection Management](#table-of-contents)
 
 By default JOrm operates directly on a raw JDBC `Connection` — it never opens or closes it, it only uses it. This keeps the library tiny and predictable, but it means **connection lifecycle and concurrency are your responsibility**. If you would rather not manage them, [let JOrm do it](#let-jorm-manage-the-connections-pool-and-read-replicas) with the built-in pool, configured from `jorm.properties`.
 
-### The threading model in one rule
+### [The threading model in one rule](#table-of-contents)
 
 > **A `Runner` and its `Connection` are not thread-safe. Use one `Runner` (and one `Connection`) per thread / per request.**
 
@@ -895,7 +895,7 @@ What is **not** safe to share:
 
 So in any concurrent application you should pull a fresh connection from a **connection pool** for each unit of work, wrap it in a `Runner`, and release it when done. Creating a `Runner` is cheap — it's just a thin wrapper.
 
-### Let JOrm manage the connections (pool and read replicas)
+### [Let JOrm manage the connections (pool and read replicas)](#table-of-contents)
 
 Put the connection in `jorm.properties` (the same file the [migrations](#configuration-file-and-command-line) use) and JOrm opens, pools and closes the connections for you. No new dependency: the pool is part of the jar.
 
@@ -921,7 +921,7 @@ List<UserDao> users = jorm.read(db ->
 jorm.write(db ->
         db.<UserDao>runner().insert(UserDao.class, user));
 
-jorm.inTransaction(db -> {              // commit when it returns, rollback when it throws
+jorm.inTransaction(db -> {              // commit when it returns, rollback when it throws; returns nothing
     db.<UserDao>runner().insert(UserDao.class, user);
     db.<OrderDao>runner().insert(OrderDao.class, order);
 });
@@ -938,6 +938,51 @@ jorm.close();                           // on shutdown
 | `connection()` / `readConnection()` | primary / replica | a pooled connection you close yourself, e.g. for a `MigrationRunner` |
 
 `db.runner()` gives you a `Runner` on the leased connection (one per entity type); `db.connection()` gives you the `Connection`. Do not keep either after the lambda returns: the connection goes back to the pool. If the lambda throws something that is not an `SQLException`, it is wrapped in one (as in `Runner.transaction`).
+
+### [Returning a value: a payload built from several queries](#table-of-contents)
+
+`inTransaction` returns nothing. `read`, `write` and `transaction` return whatever the lambda returns, so one method can run several queries and hand back a single object:
+
+```java
+public class BatchReport {
+    // batch, summary (may be null), sales, batchesWaiting; constructor and getters omitted
+}
+
+public BatchReport report(Jorm jorm, String batch) throws SQLException {
+    return jorm.read(db -> {
+        List<SalesSummaryDao> summary = db.<SalesSummaryDao>runner().select(
+                new Selector()
+                        .select("sales_summary", "batch", "average", "salesCount")
+                        .where("batch = :batch", p -> p.put("batch", batch)),
+                SalesSummaryDao.class);
+
+        List<SaleDao> sales = db.<SaleDao>runner().select(
+                new Selector()
+                        .select("sale_amounts", "amount")
+                        .where("batch = :batch", p -> p.put("batch", batch)),
+                SaleDao.class);
+
+        int waiting = db.<SalesPoolDao>runner().select(
+                new Selector().select("sales_pool", "batch"),
+                SalesPoolDao.class).size();
+
+        return new BatchReport(batch, summary.isEmpty() ? null : summary.get(0), sales, waiting);
+    });
+}
+```
+
+All the queries of the lambda use the same pooled connection, and the connection goes back to the pool when the lambda returns. With `transaction` the payload can also include what the transaction just wrote, since it sees its own changes, and it is returned only if the transaction commits:
+
+```java
+BatchReport report = jorm.transaction(db -> {
+    db.<SalesPoolDao>runner().insert(SalesPoolDao.class, new SalesPoolDao("NEXT"));
+    int waiting = db.<SalesPoolDao>runner().select(
+            new Selector().select("sales_pool", "batch"), SalesPoolDao.class).size();
+    return new BatchReport("NEXT", null, new ArrayList<>(), waiting);
+});
+```
+
+Each query inside `read` sees the data committed at the moment it runs. If the parts of the payload must agree with each other while other transactions are writing, run it in `transaction(ISOLATION.REPEATABLE_READ, ...)` (PostgreSQL and MySQL; Oracle offers `READ_COMMITTED` and `SERIALIZABLE`). That uses the primary node, not a replica.
 
 **Read replicas (cluster).** Databases such as MySQL (or Aurora/RDS) have one node that accepts writes and several read-only nodes. List the read nodes and `read(...)` spreads over them; writes and transactions always go to the primary:
 
@@ -975,7 +1020,7 @@ public Jorm jorm() throws IOException {
 }
 ```
 
-### Plain JDBC
+### [Plain JDBC](#table-of-contents)
 
 Use a pool (HikariCP is the recommended choice — small, fast, and aligned with JOrm's philosophy) and grab one connection per operation. The try-with-resources block returns the connection to the pool automatically:
 
@@ -999,7 +1044,7 @@ try (Connection conn = dataSource.getConnection()) {
 
 > Do **not** cache a single `Connection` in a static field and reuse it from multiple threads. Always take one from the pool per unit of work.
 
-### Spring
+### [Spring](#table-of-contents)
 
 Spring already manages a pooled `DataSource` (HikariCP by default). Inject it and open a connection per operation. Let Spring's `DataSourceUtils` hand you the connection so JOrm participates in Spring-managed transactions when present:
 
@@ -1159,7 +1204,7 @@ public class UserService {
 
 The one rule that never changes: **one `Connection` per operation/thread, taken from the pool** (Spring gives you HikariCP by default). Never share a `Runner` or a `Connection` across threads.
 
-### AWS Lambda / Serverless
+### [AWS Lambda / Serverless](#table-of-contents)
 
 Serverless changes the trade-offs. Each Lambda execution environment handles **one request at a time**, and many short-lived containers can hammer the database with connections simultaneously. The goals are: minimize cold-start cost and avoid exhausting database connections.
 
@@ -1202,7 +1247,7 @@ JOrm's near-zero startup cost (no reflection scanning at boot, no proxy generati
 
 ---
 
-## Relationships (OneToMany / ManyToOne)
+## [Relationships (OneToMany / ManyToOne)](#table-of-contents)
 
 JOrm does not provide `@OneToMany` or `@ManyToOne` annotations. This is a deliberate design decision.
 
@@ -1247,7 +1292,7 @@ This keeps queries visible, predictable, and easy to optimize.
 
 ---
 
-## Metrics
+## [Metrics](#table-of-contents)
 
 JOrm includes a built-in performance monitoring system. Enable it per query with `enableMetrics(alias)`:
 
@@ -1259,7 +1304,7 @@ new Runner<UserDao>(connection)
 
 Metrics are stored **globally as a singleton** — shared across all `Runner` instances.
 
-### Slow Query Detection
+### [Slow Query Detection](#table-of-contents)
 
 Configure the global threshold (default: 200ms):
 
@@ -1267,7 +1312,7 @@ Configure the global threshold (default: 200ms):
 Metrics.setSlowThreshold(300); // queries over 300ms are marked as slow
 ```
 
-### Accessing Metrics
+### [Accessing Metrics](#table-of-contents)
 
 ```java
 // Metrics for a specific alias
@@ -1282,7 +1327,7 @@ List<TimeRecord> allSlow = JormLogger.getAllSlowQueries();
 Map<String, Metrics> all = JormLogger.getMetrics();
 ```
 
-### Debug Endpoint
+### [Debug Endpoint](#table-of-contents)
 
 `getMetricsSummary()` returns a JSON string ready to be served from a debug endpoint:
 
@@ -1320,7 +1365,7 @@ Example response:
 }
 ```
 
-### Flush
+### [Flush](#table-of-contents)
 
 Clear all accumulated metrics (useful between test runs or on demand):
 
@@ -1330,7 +1375,7 @@ JormLogger.flush();
 
 ---
 
-## Debug Logging
+## [Debug Logging](#table-of-contents)
 
 Enable query logging for a specific runner:
 
@@ -1342,7 +1387,7 @@ List<UserDao> users = new Runner<UserDao>(connection)
 
 ---
 
-## Caching
+## [Caching](#table-of-contents)
 
 `Jorm` can keep the result of a query in a cache, so the same query with the same parameters does not reach the database again. It is opt-in per query: only `cachedSelect` uses it.
 
@@ -1365,7 +1410,7 @@ users|app.UserDao|SELECT id, name, email FROM users WHERE role = ?|[admin]
 
 `role = 'user'`, another `IN (...)` list (or the same one in another order) or another entity type is another entry.
 
-### Invalidation
+### [Invalidation](#table-of-contents)
 
 Writes made through `Jorm` drop the cached queries of the tables they touched, right after they commit:
 
@@ -1382,7 +1427,7 @@ jorm.inTransaction(db -> {
 - Insert, update, delete and batch insert made with `db.runner()` are tracked. Raw SQL on `db.connection()`, another application or a migration are not: call `jorm.invalidateCache("users")` for those (or `jorm.clearCache()`).
 - With read replicas, a replica that lags can put an old row back in the cache just after an invalidation. Use a short TTL for those queries, or read them with `write(...)`.
 
-### Choosing where it lives: `setCache`
+### [Choosing where it lives: `setCache`](#table-of-contents)
 
 With no setup, the first `cachedSelect` creates an internal in-memory cache (60 s TTL, 1000 entries, least recently used evicted first). To change it, pass a callback to `setCache`:
 
@@ -1418,7 +1463,7 @@ jorm.setCache(cache -> cache
 
 `get`, `put` and `invalidate` are required (`clear` is optional and only used by `clearCache()`), and you cannot mix them with `provider(...)`. Implementing the `CacheProvider` interface is the same thing in one class.
 
-### Things to know
+### [Things to know](#table-of-contents)
 
 - **A cache that fails never fails the query.** If Redis is down, the error goes to `onError` (it prints to `System.err` by default) and the query runs on the database.
 - The list a hit returns is shared and read-only; treat the entities in it as read-only too.
@@ -1431,7 +1476,7 @@ JOrm's [Metrics](#metrics) can help you identify which queries are worth caching
 
 ---
 
-## Why JOrm?
+## [Why JOrm?](#table-of-contents)
 
 JOrm does not try to abstract SQL away. It gives you:
 
@@ -1448,7 +1493,7 @@ Because of its **< 150KB footprint** and **single lightweight dependency**, JOrm
 - High-throughput APIs where ORM overhead is unacceptable
 
 ---
-## Testing
+## [Testing](#table-of-contents)
 
 JOrm includes integration tests powered by [Testcontainers](https://testcontainers.com/).
 
@@ -1471,7 +1516,7 @@ without requiring developers to install or configure PostgreSQL, MySQL or Oracle
 To keep the suite fast, each dialect starts its container **once** and shares it across all
 test methods, rather than booting a fresh container per test.
 ---
-## Why JOrm Exists
+## [Why JOrm Exists](#table-of-contents)
 
 JOrm was created after working on large enterprise systems where SQL queries were duplicated across many services.
 
@@ -1482,6 +1527,6 @@ Traditional ORMs like Hibernate were not a good fit for those environments due t
 JOrm was designed as a lightweight alternative that allows developers to keep full control over SQL while reducing duplication and improving maintainability.
 ---
 
-## License
+## [License](#table-of-contents)
 
 MIT License
