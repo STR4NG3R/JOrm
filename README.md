@@ -611,6 +611,46 @@ try {
 }
 ```
 
+### Example: several steps, one transaction
+
+A batch of sales is waiting in `sales_pool`. In one transaction the code reads the amounts, calculates the average in Java, saves it in `sales_summary` and takes the batch out of the pool. This one uses [`Jorm`](#let-jorm-manage-the-connections-pool-and-read-replicas), which commits when the lambda returns and rolls back when it throws; with your own connection, use `Runner.transaction` the same way.
+
+```java
+public double processBatch(Jorm jorm, String batch) throws SQLException {
+    return jorm.transaction(db -> {
+
+        // 1. read the amounts of the batch
+        List<SaleDao> sales = db.<SaleDao>runner().select(
+                new Selector()
+                        .select("sale_amounts", "amount")
+                        .where("batch = :batch", p -> p.put("batch", batch)),
+                SaleDao.class);
+        if (sales.isEmpty())
+            throw new IllegalStateException("Batch " + batch + " has no sales");
+
+        // 2. calculate in Java
+        double sum = 0;
+        for (SaleDao sale : sales) sum += sale.getAmount();
+        double average = sum / sales.size();
+
+        // 3. save the summary
+        db.<SalesSummaryDao>runner().insert(SalesSummaryDao.class,
+                new SalesSummaryDao(batch, average, sales.size()));
+
+        // 4. take the batch out of the pool
+        int removed = db.<SalesPoolDao>runner().delete(
+                new Delete().from("sales_pool").where("batch = :batch", p -> p.put("batch", batch)),
+                true); // hard delete
+        if (removed != 1)
+            throw new IllegalStateException("Batch " + batch + " was not in the pool");
+
+        return average;
+    });
+}
+```
+
+**If any step fails, the whole transaction is rolled back, as `ROLLBACK` does in SQL.** Here, a batch with sales that is not in the pool fails at step 4: the summary inserted in step 3 is undone as well, and the caller gets an `SQLException` whose cause is the `IllegalStateException`. Nothing is left half done: either the summary is saved *and* the batch leaves the pool, or neither happens.
+
 ---
 
 ## Migrations
@@ -1328,6 +1368,75 @@ This approach gives you full control over:
 - **Cache invalidation** on write operations
 - **Consistency model** (cache-aside, write-through, etc.)
 - **Serialization format** (JSON, MessagePack, etc.)
+
+### Cache keys that include the parameters
+
+Building the key by hand (`"users:role:" + role`) breaks as soon as a query has more filters: forget one parameter and two different queries share an entry. A safer key is built from the query itself. A `Selector` already knows its tables, its SQL and the values bound to it, so the key can be derived from them:
+
+```java
+public static String key(Class<?> type, Selector selector) throws InvalidSqlGenerationException {
+    SqlParameter query = selector.getSqlAndParameters();
+    return String.join(",", selector.getTableNames()) + "|" + type.getName()
+            + "|" + query.getSql() + "|" + query.getListParameters();
+}
+// users|app.UserDao|SELECT id, name FROM users WHERE role = ?|[admin]
+```
+
+The same query with another value (`role = 'user'`), another `IN` list or another entity type gets another key. This is a small in-memory cache that uses it; swap the map for Redis or Caffeine if you need to share it between instances:
+
+```java
+public class QueryCache {
+    private static final class Entry {
+        final Object value;
+        final long expiresAt;
+        Entry(Object value, long expiresAt) { this.value = value; this.expiresAt = expiresAt; }
+    }
+
+    private final ConcurrentHashMap<String, Entry> entries = new ConcurrentHashMap<>();
+    private final long ttlMs;
+
+    public QueryCache(long ttlMs) { this.ttlMs = ttlMs; }
+
+    /** The cached value if it is still fresh, otherwise what the loader returns (which is then cached). */
+    @SuppressWarnings("unchecked")
+    public <V> V get(String key, Callable<V> loader) throws Exception {
+        Entry hit = entries.get(key);
+        if (hit != null && hit.expiresAt > System.currentTimeMillis()) return (V) hit.value;
+        V value = loader.call();
+        entries.put(key, new Entry(value, System.currentTimeMillis() + ttlMs));
+        return value;
+    }
+
+    /** Drops every entry whose query touched the table (joins included). */
+    public void invalidate(String table) {
+        entries.keySet().removeIf(k ->
+                Arrays.asList(k.substring(0, k.indexOf('|')).split(",")).contains(table));
+    }
+}
+```
+
+```java
+QueryCache cache = new QueryCache(60_000);
+
+Selector selector = new Selector()
+        .select("users", "id", "name", "email")
+        .where("role = :role", p -> p.put("role", role));
+
+List<UserDao> users = cache.get(
+        key(UserDao.class, selector),
+        () -> jorm.read(db -> db.<UserDao>runner().select(selector, UserDao.class)));
+
+// after a write to users has committed
+cache.invalidate("users");
+```
+
+Things to know:
+
+- **Invalidate after the commit**, not before: otherwise a concurrent read can cache the old data again.
+- A cached list is shared between callers, so treat the entities in it as read-only.
+- The key uses the text of each parameter (`toString`). Standard values (numbers, strings, dates, UUIDs) are fine; for your own objects, make sure `toString` includes everything that matters.
+- Options that are not part of the SQL, such as `Runner.withDeleted(...)`, are not in the key. Add them to it if you use both modes on the same query.
+- With several application instances an in-memory cache can serve stale data after a write on another instance. Use a shared cache (Redis) or a short TTL.
 
 JOrm's [Metrics](#metrics) can help you identify which queries are worth caching — start with the ones showing high average duration or frequent slow query flags.
 

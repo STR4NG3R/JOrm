@@ -897,4 +897,92 @@ public abstract class AbstractDialectTest {
                             .revert(io.github.str4ng3r.migration.MigrationLoader.fromPackage("testmigrations"))));
         }
     }
+
+    // -------------------------------------------------------------------------
+    // Transaction example: read, compute in Java, save a summary, remove from the pool
+    // -------------------------------------------------------------------------
+
+    /** The same steps as the README example. Returns the average of the batch. */
+    private static double processBatch(io.github.str4ng3r.connection.Jorm jorm, String batch) throws SQLException {
+        return jorm.transaction(db -> {
+            // 1. read the amounts of the batch
+            List<dao.SaleDao> sales = db.<dao.SaleDao>runner().select(
+                    new Selector().select("sale_amounts", "amount").where("batch = :batch", p -> p.put("batch", batch)),
+                    dao.SaleDao.class);
+            if (sales.isEmpty()) throw new IllegalStateException("Batch " + batch + " has no sales");
+
+            // 2. calculate in Java
+            double sum = 0;
+            for (dao.SaleDao sale : sales) sum += sale.getAmount();
+            double average = sum / sales.size();
+
+            // 3. save the summary
+            db.<dao.SalesSummaryDao>runner().insert(dao.SalesSummaryDao.class,
+                    new dao.SalesSummaryDao(batch, average, sales.size()));
+
+            // 4. take the batch out of the pool
+            int removed = db.<dao.SalesPoolDao>runner().delete(
+                    new io.github.str4ng3r.common.Delete().from("sales_pool")
+                            .where("batch = :batch", p -> p.put("batch", batch)),
+                    true);
+            if (removed != 1) throw new IllegalStateException("Batch " + batch + " was not in the pool");
+
+            return average;
+        });
+    }
+
+    @Test
+    public void w7_transactionWithSeveralStepsCommitsOrRollsBackTogether() throws Exception {
+        Connection c = getConnection();
+        // only what this test creates is dropped afterwards
+        List<String> created = Arrays.asList("sale_amounts", "sales_summary", "sales_pool");
+        for (Class<?> entity : new Class<?>[]{dao.SaleDao.class, dao.SalesSummaryDao.class, dao.SalesPoolDao.class}) {
+            io.github.str4ng3r.migration.SchemaDiff diff = io.github.str4ng3r.migration.MigrationGenerator.diff(c, entity);
+            assertEquals("the test table must not exist yet: " + entity.getSimpleName(), 1, diff.getUp().size());
+            assertTrue(diff.getUp().get(0).startsWith("CREATE TABLE"));
+            try (java.sql.Statement st = c.createStatement()) {
+                st.execute(diff.getUp().get(0));
+            }
+        }
+
+        try (io.github.str4ng3r.connection.Jorm jorm = io.github.str4ng3r.connection.Jorm
+                .fromConfig(io.github.str4ng3r.connection.JormConfig.from(datasource()))) {
+
+            jorm.inTransaction(db -> {
+                for (double amount : new double[]{10, 20, 30})
+                    db.<dao.SaleDao>runner().insert(dao.SaleDao.class, new dao.SaleDao("OK", amount));
+                db.<dao.SaleDao>runner().insert(dao.SaleDao.class, new dao.SaleDao("BROKEN", 50.0));
+                db.<dao.SalesPoolDao>runner().insert(dao.SalesPoolDao.class, new dao.SalesPoolDao("OK"));
+                // "BROKEN" has sales but is not in the pool: the last step of processBatch fails
+            });
+
+            // success: summary saved and batch removed from the pool
+            assertEquals(20.0, processBatch(jorm, "OK"), 0.0001);
+            List<dao.SalesSummaryDao> ok = jorm.read(db -> db.<dao.SalesSummaryDao>runner().select(
+                    new Selector().select("sales_summary", "batch", "average", "salesCount")
+                            .where("batch = :b", p -> p.put("b", "OK")), dao.SalesSummaryDao.class));
+            assertEquals(1, ok.size());
+            assertEquals(20.0, ok.get(0).getAverage(), 0.0001);
+            assertEquals(Integer.valueOf(3), ok.get(0).getSalesCount());
+            assertEquals(0, jorm.read(db -> db.<dao.SalesPoolDao>runner().select(
+                    new Selector().select("sales_pool", "batch"), dao.SalesPoolDao.class)).size());
+
+            // failure at the last step: the summary inserted before it is rolled back too
+            try {
+                processBatch(jorm, "BROKEN");
+                fail("expected the transaction to fail");
+            } catch (SQLException e) {
+                assertTrue(e.getCause() instanceof IllegalStateException);
+                assertTrue(e.getMessage().contains("was not in the pool"));
+            }
+            assertEquals(0, jorm.read(db -> db.<dao.SalesSummaryDao>runner().select(
+                    new Selector().select("sales_summary", "batch", "average", "salesCount")
+                            .where("batch = :b", p -> p.put("b", "BROKEN")), dao.SalesSummaryDao.class)).size());
+        } finally {
+            for (String table : created)
+                try (java.sql.Statement st = c.createStatement()) {
+                    st.execute("DROP TABLE " + table);
+                }
+        }
+    }
 }
