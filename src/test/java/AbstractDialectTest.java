@@ -931,6 +931,29 @@ public abstract class AbstractDialectTest {
         });
     }
 
+    /** The same code as the README example: one payload built from three queries. */
+    private static dao.BatchReport report(io.github.str4ng3r.connection.Jorm jorm, String batch) throws SQLException {
+        return jorm.read(db -> {
+            List<dao.SalesSummaryDao> summary = db.<dao.SalesSummaryDao>runner().select(
+                    new Selector()
+                            .select("sales_summary", "batch", "average", "salesCount")
+                            .where("batch = :batch", p -> p.put("batch", batch)),
+                    dao.SalesSummaryDao.class);
+
+            List<dao.SaleDao> sales = db.<dao.SaleDao>runner().select(
+                    new Selector()
+                            .select("sale_amounts", "amount")
+                            .where("batch = :batch", p -> p.put("batch", batch)),
+                    dao.SaleDao.class);
+
+            int waiting = db.<dao.SalesPoolDao>runner().select(
+                    new Selector().select("sales_pool", "batch"),
+                    dao.SalesPoolDao.class).size();
+
+            return new dao.BatchReport(batch, summary.isEmpty() ? null : summary.get(0), sales, waiting);
+        });
+    }
+
     @Test
     public void w7_transactionWithSeveralStepsCommitsOrRollsBackTogether() throws Exception {
         Connection c = getConnection();
@@ -978,6 +1001,26 @@ public abstract class AbstractDialectTest {
             assertEquals(0, jorm.read(db -> db.<dao.SalesSummaryDao>runner().select(
                     new Selector().select("sales_summary", "batch", "average", "salesCount")
                             .where("batch = :b", p -> p.put("b", "BROKEN")), dao.SalesSummaryDao.class)).size());
+
+            // a payload built from several queries
+            dao.BatchReport done = report(jorm, "OK");
+            assertEquals("OK", done.getBatch());
+            assertEquals(20.0, done.getSummary().getAverage(), 0.0001);
+            assertEquals(3, done.getSales().size());
+            assertEquals(0, done.getBatchesWaiting());
+
+            dao.BatchReport failed = report(jorm, "BROKEN");
+            assertNull("the failed transaction left no summary", failed.getSummary());
+            assertEquals(1, failed.getSales().size());
+
+            // inside a transaction the payload also sees what the same transaction just wrote
+            dao.BatchReport inside = jorm.transaction(db -> {
+                db.<dao.SalesPoolDao>runner().insert(dao.SalesPoolDao.class, new dao.SalesPoolDao("NEXT"));
+                int waiting = db.<dao.SalesPoolDao>runner().select(
+                        new Selector().select("sales_pool", "batch"), dao.SalesPoolDao.class).size();
+                return new dao.BatchReport("NEXT", null, new ArrayList<dao.SaleDao>(), waiting);
+            });
+            assertEquals(1, inside.getBatchesWaiting());
         } finally {
             for (String table : created)
                 try (java.sql.Statement st = c.createStatement()) {
